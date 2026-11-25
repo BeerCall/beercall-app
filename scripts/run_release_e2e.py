@@ -158,7 +158,8 @@ def run_recipe_and_reports(frontend, specs, env, compose, out):
     except Exception as error:
         recipe_error = error
     try:
-        command([*compose, "stop", "backend", "beer_worker", "daily_worker", "avatar-sprite-worker"], env=env)
+        command([*compose, "stop", "backend", "beer_worker", "daily_worker", "avatar-sprite-worker",
+                 "notification-relay-2"], env=env)
         # A fresh one-shot container combines only the API/worker data files.
         command([*compose, "run", "--rm", "--no-deps", "backend", "python", "-m", "coverage", "combine"], env=env)
         command([*compose, "run", "--rm", "--no-deps", "backend", "python", "-m", "coverage", "json", "-o", "/coverage/coverage.json"], env=env)
@@ -252,6 +253,53 @@ def main():
     for network in base.get("networks", {}).values():
         network.pop("name", None)
     services = base["services"]
+    sink_script = ROOT / "scripts/ci/push_sink.py"
+    second_relay_script = ROOT / "scripts/ci/second_relay.py"
+    sink_env_file = out / "push-sink.env"
+    sink_url = "http://notification-sink:8766/deliver"
+    push_sink_secret = secrets.token_hex(32)
+    services["notification-sink"] = {
+        "image": project + "-backend",
+        "restart": "no",
+        "expose": ["8766"],
+        "env_file": [str(sink_env_file)],
+        "command": ["python", "-u", "/sink/push_sink.py"],
+        "volumes": [{"type": "bind", "source": str(sink_script),
+                     "target": "/sink/push_sink.py", "read_only": True}],
+        "healthcheck": {
+            "test": ["CMD", "python", "-c",
+                     "import urllib.request; urllib.request.urlopen("
+                     "'http://127.0.0.1:8766/health', timeout=3)"],
+            "interval": "3s", "timeout": "3s", "retries": 10, "start_period": "5s",
+        },
+    }
+    services["notification-relay-2"] = {
+        "image": project + "-backend",
+        "restart": "no",
+        "env_file": [str(sink_env_file)],
+        "environment": {
+            "APP_ENV": "test",
+            "FIREBASE_CREDENTIALS_PATH": "",
+            "E2E_PUSH_SINK_URL": sink_url,
+            "PYTHONUNBUFFERED": "1",
+        },
+        "volumes": [{"type": "bind", "source": str(second_relay_script),
+                     "target": "/app/scripts/ci/second_relay.py", "read_only": True}],
+        "depends_on": {
+            "db_beercall": {"condition": "service_healthy"},
+            "migrate": {"condition": "service_completed_successfully"},
+            "notification-sink": {"condition": "service_healthy"},
+        },
+        "healthcheck": {
+            "test": ["CMD", "python", "-c",
+                     "from sqlalchemy import text; from db.database import engine; "
+                     "c = engine.connect(); c.execute(text('SELECT 1')); c.close()"],
+            "interval": "5s", "timeout": "5s", "retries": 10, "start_period": "15s",
+        },
+    }
+    services["backend"].setdefault("depends_on", {})["notification-sink"] = {
+        "condition": "service_healthy"
+    }
     # `dockerfile_inline` is passed through Compose interpolation again: escape
     # every dollar so `${PYTHON_IMAGE}`/`${NODE_IMAGE}` stay Dockerfile ARGs.
     backend_dockerfile = ((backend / "Dockerfile").read_text() + "\nRUN pip install --no-cache-dir coverage==7.17.2\n").replace("$", "$$")
@@ -275,8 +323,15 @@ def main():
             service["shm_size"] = "256m"
         elif name in {"frontend", "nginx_beercall"}:
             service["mem_limit"] = "64m"
+        elif name == "notification-sink":
+            service["cpus"] = 0.10
+            service["mem_limit"] = "64m"
+        elif name == "notification-relay-2":
+            service["cpus"] = 0.25
+            service["mem_limit"] = "256m"
         service["labels"] = {"beercall.test": "release-e2e"}
-        if name in {"migrate", "backend", "beer_worker", "daily_worker", "avatar-sprite-worker"}:
+        if name in {"migrate", "backend", "beer_worker", "daily_worker", "avatar-sprite-worker",
+                    "notification-sink", "notification-relay-2"}:
             service["image"] = project + "-backend"
         if "build" in service:
             build = service["build"]
@@ -298,14 +353,23 @@ def main():
                 {"type": "bind", "source": str(frontend / "public/animations"), "target": "/animations", "read_only": True}]
         if name == "nginx_beercall":
             service["ports"] = [{"target": 80, "published": str(args.port), "host_ip": "127.0.0.1", "protocol": "tcp"}]
-        if name in {"backend", "beer_worker", "daily_worker", "avatar-sprite-worker"}:
+        if name in {"backend", "beer_worker", "daily_worker", "avatar-sprite-worker",
+                    "notification-relay-2"}:
             service.setdefault("volumes", []).extend([coverage_mount, rc_mount])
             service.setdefault("environment", {})["COVERAGE_RCFILE"] = "/e2e.coveragerc"
-            module = {"backend": "uvicorn", "beer_worker": "workers.beer_call_worker", "daily_worker": "workers.daily_checks", "avatar-sprite-worker": "workers.avatar_sprite_worker"}[name]
+            module = {"backend": "uvicorn", "beer_worker": "workers.beer_call_worker",
+                      "daily_worker": "workers.daily_checks",
+                      "avatar-sprite-worker": "workers.avatar_sprite_worker",
+                      "notification-relay-2": "scripts.ci.second_relay"}[name]
             service["command"] = ["python", "-m", "coverage", "run", "-m", module] + (["main:app", "--host", "0.0.0.0", "--port", "8000"] if name == "backend" else [])
             service["stop_grace_period"] = "30s"
+        if name == "backend":
+            service.setdefault("environment", {})["E2E_PUSH_SINK_URL"] = sink_url
+            service.setdefault("env_file", []).append(str(sink_env_file))
     for name, service in services.items():
-        image = (args.backend_image if name in {"migrate", "backend", "beer_worker", "daily_worker", "avatar-sprite-worker"}
+        image = (args.backend_image if name in {"migrate", "backend", "beer_worker", "daily_worker",
+                                                "avatar-sprite-worker", "notification-sink",
+                                                "notification-relay-2"}
                  else args.frontend_image if name == "frontend"
                  else args.renderer_image if name == "avatar-renderer" else None)
         if image:
@@ -330,6 +394,13 @@ def main():
             heartbeat.touch()
     threading.Thread(target=renew, daemon=True).start()
     try:
+        # The disposable sink secret only reaches the services that use it,
+        # through a 0600 env file: never the host env, CLI, logs or Playwright.
+        sink_env_file.write_text(
+            f"PUSH_SINK_SECRET={push_sink_secret}\n", encoding="utf-8"
+        )
+        sink_env_file.chmod(0o600)
+        del push_sink_secret
         # Independent from the host command tree: cancellation cannot leave
         # CPU/GPU containers running indefinitely. Socket use is confined to
         # the validated random project label by the mounted guard program.
@@ -369,6 +440,7 @@ def main():
     finally:
         done.set()
         heartbeat.unlink(missing_ok=True)
+        sink_env_file.unlink(missing_ok=True)
         if started:
             cleanup(compose, env, out, config, failed=sys.exc_info()[0] is not None)
         else:
