@@ -440,12 +440,15 @@ def main():
     finally:
         done.set()
         heartbeat.unlink(missing_ok=True)
-        sink_env_file.unlink(missing_ok=True)
-        if started:
-            cleanup(compose, env, out, config, failed=sys.exc_info()[0] is not None)
-        else:
-            config.unlink(missing_ok=True)
-        subprocess.run(["docker", "rm", "-f", guard], capture_output=True, timeout=15)
+        try:
+            if started:
+                cleanup(compose, env, out, config, failed=sys.exc_info()[0] is not None)
+            else:
+                config.unlink(missing_ok=True)
+        finally:
+            # Keep the env file until compose has logged/stopped the project.
+            sink_env_file.unlink(missing_ok=True)
+            subprocess.run(["docker", "rm", "-f", guard], capture_output=True, timeout=15)
 
 
 if __name__ == "__main__":
