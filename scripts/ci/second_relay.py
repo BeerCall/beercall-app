@@ -52,12 +52,15 @@ EXPECTED_DB_NAME = "beercall_fluidite_demo"
 logger = logging.getLogger("beercall_second_relay")
 
 
+class LocalRegistrySaturated(RuntimeError):
+    """The bounded local policy cannot guarantee backoff; stop the worker."""
+
+
 class LocalRetryRegistry:
     """Bounded per-process failure quarantine, never shared with the API relay."""
 
     def __init__(self) -> None:
         self._entries: dict[object, dict] = {}
-        self._saturated = False
 
     def _purge_expired(self, now: float) -> None:
         expired = [
@@ -79,19 +82,16 @@ class LocalRetryRegistry:
 
     def record_success(self, event_id: object) -> None:
         self._entries.pop(event_id, None)
-        self._saturated = False
 
     def record_failure(self, event_id: object, now: float) -> None:
         self._purge_expired(now)
         entry = self._entries.get(event_id)
         if entry is None:
             if len(self._entries) >= MAX_REGISTRY_ENTRIES:
-                if not self._saturated:
-                    logger.warning(
-                        "second relay local retry registry saturated; events stay unstateful"
-                    )
-                    self._saturated = True
-                return
+                # Never evict an active entry or keep retrying without state:
+                # fail closed so the qualification cannot silently bypass the
+                # bounded retry budget.
+                raise LocalRegistrySaturated()
             entry = {"failures": 1, "quarantine_until": None}
             self._entries[event_id] = entry
         else:
@@ -174,9 +174,14 @@ def main() -> int:
                     "second relay pass finished with %s pending/error event(s)", errors
                 )
             time.sleep(POLL_INTERVAL_SECONDS)
+    except LocalRegistrySaturated:
+        logger.error("second relay stopped: local retry registry saturated")
+        return 2
     except (KeyboardInterrupt, SystemExit):
         return 0
     finally:
+        # Never leave a fresh heartbeat behind once the worker stops.
+        HEARTBEAT_PATH.unlink(missing_ok=True)
         logger.info("second qualification relay stopped")
 
 
