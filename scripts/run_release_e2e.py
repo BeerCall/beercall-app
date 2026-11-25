@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+from urllib.parse import urlsplit
 
 DEADLINE = None
 
@@ -253,6 +254,16 @@ def main():
     for network in base.get("networks", {}).values():
         network.pop("name", None)
     services = base["services"]
+    backend_environment = services["backend"].get("environment") or {}
+    database_url = backend_environment.get("DATABASE_URL")
+    if not isinstance(database_url, str):
+        raise ValueError("Test backend DATABASE_URL missing from resolved topology")
+    parsed_db = urlsplit(database_url)
+    if (parsed_db.scheme != "postgresql+psycopg"
+            or parsed_db.hostname != "db_beercall"
+            or parsed_db.port != 5432
+            or parsed_db.path != "/beercall_fluidite_demo"):
+        raise ValueError("Test backend DATABASE_URL is not the isolated PostgreSQL target")
     sink_script = ROOT / "scripts/ci/push_sink.py"
     second_relay_script = ROOT / "scripts/ci/second_relay.py"
     sink_env_file = out / "push-sink.env"
@@ -281,6 +292,7 @@ def main():
             "APP_ENV": "test",
             "FIREBASE_CREDENTIALS_PATH": "",
             "E2E_PUSH_SINK_URL": sink_url,
+            "DATABASE_URL": database_url,
             "PYTHONUNBUFFERED": "1",
         },
         "volumes": [{"type": "bind", "source": str(second_relay_script),
@@ -292,9 +304,17 @@ def main():
         },
         "healthcheck": {
             "test": ["CMD", "python", "-c",
-                     "from sqlalchemy import text; from db.database import engine; "
-                     "c = engine.connect(); c.execute(text('SELECT 1')); c.close()"],
-            "interval": "5s", "timeout": "5s", "retries": 10, "start_period": "15s",
+                     "import os, sys, time; from sqlalchemy import inspect; "
+                     "from db.database import engine; "
+                     "h = '/tmp/beercall-second-relay-heartbeat'; "
+                     "ok = (engine.url.get_backend_name() == 'postgresql' "
+                     "and engine.url.host == 'db_beercall' "
+                     "and engine.url.database == 'beercall_fluidite_demo' "
+                     "and inspect(engine).has_table('realtime_events') "
+                     "and os.path.exists(h) "
+                     "and time.time() - os.path.getmtime(h) <= 120); "
+                     "sys.exit(0 if ok else 1)"],
+            "interval": "5s", "timeout": "5s", "retries": 6, "start_period": "15s",
         },
     }
     services["backend"].setdefault("depends_on", {})["notification-sink"] = {
