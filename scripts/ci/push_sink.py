@@ -15,7 +15,10 @@ Closed protocol (all response bodies are JSON unless stated otherwise):
 * ``GET /records`` -> ``200 {"records": [...]}``. Every authenticated
   synthetic delivery attempt with a valid input is captured at reception,
   before its delay or simulated response. A record is an attempt, not an
-  acceptance, an SDK call or an OS delivery.
+  acceptance, an SDK call or an OS delivery. Once any attempt could not be
+  captured because of a capacity limit, an irreversible latch makes every
+  later ``GET /records`` answer HTTP 503 ``{"error": "capture_incomplete"}``
+  instead of a silently partial list.
 * ``POST /scenario`` with ``{"token", "mode", "delay_ms"?}`` configures the
   simulated outcome for one synthetic token. Default is accepted, delay 0.
 
@@ -37,8 +40,11 @@ disposable qualification network, under 64 MiB / 0.10 CPU.
 Captures are bounded to 500 attempts and 1 MiB of encoded JSON. When the
 capture is full, ``/deliver`` answers HTTP 503 ``{"error": "capture_full"}`` so
 the qualification fails explicitly instead of losing evidence or reporting a
-success. At most one bounded ``/records`` response is built and sent at a time;
-other concurrent calls receive HTTP 503 ``{"error": "records_busy"}``.
+success. That refusal sets an irreversible ``capture_incomplete`` latch: every
+later ``/records`` call answers HTTP 503 ``{"error": "capture_incomplete"}``
+and never a partial list. At most one bounded ``/records`` response is built
+and sent at a time; other concurrent calls receive HTTP 503
+``{"error": "records_busy"}`` without setting the latch.
 """
 from __future__ import annotations
 
@@ -134,6 +140,7 @@ class SinkState:
         self._lock = threading.Lock()
         self._records: list[bytes] = []
         self._record_bytes = 0
+        self._capture_incomplete = False
         self._scenarios: dict[str, tuple[str, int]] = {}
 
     def scenario(self, token: str) -> tuple[str, int]:
@@ -148,22 +155,31 @@ class SinkState:
             return True
 
     def capture(self, entry: dict) -> bool:
-        """Record one valid attempt at reception, bounded by count and bytes."""
+        """Record one valid attempt at reception, bounded by count and bytes.
+
+        Any capacity refusal sets an irreversible latch under the same lock so
+        no later snapshot can look complete after a lost attempt.
+        """
         encoded = json.dumps(
             entry, ensure_ascii=False, separators=(",", ":")
         ).encode("utf-8")
         with self._lock:
+            if self._capture_incomplete:
+                return False
             if len(self._records) >= MAX_RECORDS:
+                self._capture_incomplete = True
                 return False
             if self._record_bytes + len(encoded) > MAX_CAPTURE_BYTES:
+                self._capture_incomplete = True
                 return False
             self._records.append(encoded)
             self._record_bytes += len(encoded)
             return True
 
-    def record_parts(self) -> list[bytes]:
+    def record_snapshot(self) -> tuple[list[bytes], bool]:
+        """Atomically read the records and the irreversible loss latch."""
         with self._lock:
-            return list(self._records)
+            return list(self._records), self._capture_incomplete
 
 
 class SinkServer(ThreadingHTTPServer):
@@ -281,7 +297,12 @@ class SinkHandler(BaseHTTPRequestHandler):
                 self._send_json(503, {"error": "records_busy"})
                 return
             try:
-                parts = self.server.state.record_parts()
+                parts, incomplete = self.server.state.record_snapshot()
+                if incomplete:
+                    # A lost attempt is irreversible: never return a partial
+                    # list that could look like complete evidence.
+                    self._send_json(503, {"error": "capture_incomplete"})
+                    return
                 body = _records_body(parts)
                 if body is None:
                     self._send_json(503, {"error": "records_response_too_large"})
