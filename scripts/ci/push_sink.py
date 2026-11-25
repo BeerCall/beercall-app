@@ -12,7 +12,10 @@ Closed protocol (all response bodies are JSON unless stated otherwise):
   -> ``200 {"status": "accepted"}``
   -> ``200 {"status": "rejected", "reason": "unregistered"|"invalid_request"}``
   -> ``200 {"status": "pending", "category": "authorization"|"firebase_error"}``
-* ``GET /records`` -> ``200 {"records": [...]}``, accepted deliveries only.
+* ``GET /records`` -> ``200 {"records": [...]}``. Every authenticated
+  synthetic delivery attempt with a valid input is captured at reception,
+  before its delay or simulated response. A record is an attempt, not an
+  acceptance, an SDK call or an OS delivery.
 * ``POST /scenario`` with ``{"token", "mode", "delay_ms"?}`` configures the
   simulated outcome for one synthetic token. Default is accepted, delay 0.
 
@@ -30,6 +33,12 @@ bounded, and contain only the synthetic token, event_id, message and data.
 No application module, database, Firebase credential or outbound network call
 is used. The sink is expected to run without any host port, inside the
 disposable qualification network, under 64 MiB / 0.10 CPU.
+
+Captures are bounded to 500 attempts and 1 MiB of encoded JSON. When the
+capture is full, ``/deliver`` answers HTTP 503 ``{"error": "capture_full"}`` so
+the qualification fails explicitly instead of losing evidence or reporting a
+success. At most one bounded ``/records`` response is built and sent at a time;
+other concurrent calls receive HTTP 503 ``{"error": "records_busy"}``.
 """
 from __future__ import annotations
 
@@ -50,6 +59,8 @@ SECRET_ENV = "PUSH_SINK_SECRET"
 
 MAX_BODY_BYTES = 64 * 1024
 MAX_RECORDS = 500
+MAX_CAPTURE_BYTES = 1024 * 1024
+MAX_RECORDS_RESPONSE_BYTES = MAX_CAPTURE_BYTES + MAX_RECORDS + 64
 MAX_SCENARIOS = 200
 MAX_CONCURRENCY = 16
 MAX_DELAY_MS = 5000
@@ -59,6 +70,17 @@ MAX_DATA_ENTRIES = 16
 MAX_DATA_VALUE_LENGTH = 512
 TIMEOUT_HOLD_SECONDS = 6.0
 SOCKET_TIMEOUT_SECONDS = 10.0
+
+RECORDS_PREFIX = b'{"records":['
+RECORDS_SUFFIX = b"]}"
+
+ROUTE_NAMES = {
+    "/health": "health",
+    "/deliver": "deliver",
+    "/records": "records",
+    "/scenario": "scenario",
+}
+KNOWN_METHODS = frozenset({"GET", "POST"})
 
 TOKEN_RE = re.compile(r"^e2e-notification-[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$")
 EVENT_ID_RE = re.compile(
@@ -82,12 +104,36 @@ MODES = frozenset({
 })
 
 
+def _records_body(parts: list[bytes]) -> bytearray | None:
+    """Build the bounded JSON response in one buffer, or None if oversized."""
+    size = (
+        len(RECORDS_PREFIX)
+        + sum(len(part) for part in parts)
+        + max(0, len(parts) - 1)
+        + len(RECORDS_SUFFIX)
+    )
+    if size > MAX_RECORDS_RESPONSE_BYTES:
+        return None
+    body = bytearray(size)
+    cursor = len(RECORDS_PREFIX)
+    body[:cursor] = RECORDS_PREFIX
+    for index, part in enumerate(parts):
+        if index:
+            body[cursor] = 0x2C  # comma separator
+            cursor += 1
+        body[cursor:cursor + len(part)] = part
+        cursor += len(part)
+    body[cursor:cursor + len(RECORDS_SUFFIX)] = RECORDS_SUFFIX
+    return body
+
+
 class SinkState:
-    """In-memory scenario configuration and accepted-delivery records."""
+    """In-memory scenario configuration and delivery-attempt captures."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._records: list[dict] = []
+        self._records: list[bytes] = []
+        self._record_bytes = 0
         self._scenarios: dict[str, tuple[str, int]] = {}
 
     def scenario(self, token: str) -> tuple[str, int]:
@@ -101,14 +147,21 @@ class SinkState:
             self._scenarios[token] = (mode, delay_ms)
             return True
 
-    def record(self, entry: dict) -> bool:
+    def capture(self, entry: dict) -> bool:
+        """Record one valid attempt at reception, bounded by count and bytes."""
+        encoded = json.dumps(
+            entry, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
         with self._lock:
             if len(self._records) >= MAX_RECORDS:
                 return False
-            self._records.append(entry)
+            if self._record_bytes + len(encoded) > MAX_CAPTURE_BYTES:
+                return False
+            self._records.append(encoded)
+            self._record_bytes += len(encoded)
             return True
 
-    def records(self) -> list[dict]:
+    def record_parts(self) -> list[bytes]:
         with self._lock:
             return list(self._records)
 
@@ -122,6 +175,7 @@ class SinkServer(ThreadingHTTPServer):
         self.state = state
         self.secret_digest = secret_digest
         self._slots = threading.BoundedSemaphore(MAX_CONCURRENCY)
+        self.records_slot = threading.BoundedSemaphore(1)
 
     def process_request(self, request, client_address):
         if not self._slots.acquire(blocking=False):
@@ -154,10 +208,19 @@ class SinkHandler(BaseHTTPRequestHandler):
     timeout = SOCKET_TIMEOUT_SECONDS
 
     def log_message(self, fmt, *args):
-        # Never log headers or bodies: no secret or token can leak here.
-        sys.stderr.write(f"{self.command} {urlsplit(self.path).path}\n")
+        # Only a closed route name and a known method, never the raw target,
+        # query, headers, body, token or secret.
+        route = ROUTE_NAMES.get(self._route_path(), "unknown")
+        method = self.command if self.command in KNOWN_METHODS else "OTHER"
+        sys.stderr.write(f"{method} {route}\n")
 
-    def _send_raw(self, status: int, body: bytes, content_type: str) -> None:
+    def _route_path(self) -> str:
+        try:
+            return urlsplit(self.path).path
+        except ValueError:
+            return ""
+
+    def _send_raw(self, status: int, body: bytes | bytearray, content_type: str) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
@@ -206,7 +269,7 @@ class SinkHandler(BaseHTTPRequestHandler):
         return payload, None
 
     def do_GET(self) -> None:
-        path = urlsplit(self.path).path
+        path = self._route_path()
         if path == "/health":
             self._send_json(200, {"status": "ok"})
             return
@@ -214,12 +277,23 @@ class SinkHandler(BaseHTTPRequestHandler):
             if not self._authorized():
                 self._send_json(401, {"error": "unauthorized"})
                 return
-            self._send_json(200, {"records": self.server.state.records()})
+            if not self.server.records_slot.acquire(blocking=False):
+                self._send_json(503, {"error": "records_busy"})
+                return
+            try:
+                parts = self.server.state.record_parts()
+                body = _records_body(parts)
+                if body is None:
+                    self._send_json(503, {"error": "records_response_too_large"})
+                    return
+                self._send_raw(200, body, "application/json; charset=utf-8")
+            finally:
+                self.server.records_slot.release()
             return
         self._send_json(404, {"error": "not_found"})
 
     def do_POST(self) -> None:
-        path = urlsplit(self.path).path
+        path = self._route_path()
         if path == "/deliver":
             if not self._authorized():
                 self._send_json(401, {"error": "unauthorized"})
@@ -277,6 +351,18 @@ class SinkHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"status": "rejected", "reason": "invalid_request"})
                 return
 
+        entry = {
+            "token": token,
+            "event_id": event_id,
+            "message": {"title": title, "body": body},
+            "data": data,
+        }
+        # Capture the attempt at reception, before any delay or response, for
+        # every simulated mode. An attempt is not an acceptance.
+        if not self.server.state.capture(entry):
+            self._send_json(503, {"error": "capture_full"})
+            return
+
         mode, delay_ms = self.server.state.scenario(token)
 
         if mode == "timeout":
@@ -303,15 +389,6 @@ class SinkHandler(BaseHTTPRequestHandler):
         elif mode == "pending_firebase_error":
             self._send_json(200, {"status": "pending", "category": "firebase_error"})
         else:
-            entry = {
-                "token": token,
-                "event_id": event_id,
-                "message": {"title": title, "body": body},
-                "data": data,
-            }
-            if not self.server.state.record(entry):
-                self._send_json(503, {"error": "records_full"})
-                return
             self._send_json(200, {"status": "accepted"})
 
     def _scenario(self, payload: dict) -> None:
