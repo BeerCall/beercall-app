@@ -1,4 +1,4 @@
-"""Run the current 51 browser scenarios on a disposable, instrumented release.
+"""Run the current 54 browser scenarios on a disposable, instrumented release.
 
 Never uses production credentials, bind-mounted uploads or the personal demo DB.
 Coverage scopes are those of the existing frontend report scripts, unchanged.
@@ -36,8 +36,9 @@ def enough_host_memory():
 
 ROOT = Path(__file__).resolve().parents[1]
 # Current release recipe: the fluidite suite without the world-probe measurements.
-# 44 historical scenarios + 7 isolated apéro-grouping scenarios (14c-1).
-RELEASE_SCENARIOS = 51
+# 44 historical scenarios + 7 isolated apéro-grouping scenarios (14c-1)
+# + 3 discussion notification scenarios (C1-C3) = 54.
+RELEASE_SCENARIOS = 54
 EXCLUDED_SPECS = {"world-probe.spec.ts"}
 
 
