@@ -184,6 +184,7 @@ jobs:
             ${{ runner.temp }}/release-e2e/playwright/report.json
             ${{ runner.temp }}/release-e2e/playwright/html-report/
             ${{ runner.temp }}/release-e2e/compose.log
+            ${{ runner.temp }}/release-e2e/consumer-monitor.json
           if-no-files-found: warn
           retention-days: 7
 
