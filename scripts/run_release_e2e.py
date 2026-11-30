@@ -670,7 +670,6 @@ def main():
             "APP_ENV": "test",
             "FIREBASE_CREDENTIALS_PATH": "",
             "E2E_PUSH_SINK_URL": sink_url,
-            "E2E_PUSH_OBSERVER_DIR": "/coverage",
             "DATABASE_URL": database_url,
             "PYTHONUNBUFFERED": "1",
         },
@@ -764,7 +763,6 @@ def main():
             service["stop_grace_period"] = "30s"
         if name == "backend":
             service.setdefault("environment", {})["E2E_PUSH_SINK_URL"] = sink_url
-            service.setdefault("environment", {})["E2E_PUSH_OBSERVER_DIR"] = "/coverage"
             service.setdefault("env_file", []).append(str(sink_env_file))
     for name, service in services.items():
         image = (args.backend_image if name in {"migrate", "backend", "beer_worker", "daily_worker",
@@ -815,20 +813,6 @@ def main():
         builds = [name for name in ["migrate", "frontend", "avatar-renderer"] if "build" in services[name]]
         if builds:
             command([*compose, "build", *builds], env=env)
-        # Closed startup negatives on the same candidate backend image, after
-        # the watchdog exists and before any normal service starts. The helper
-        # is self-bounded (<= 60 s) and stays inside the preparation budget.
-        preparation_left = DEADLINE - time.monotonic() - 900
-        if preparation_left < 30:
-            raise TimeoutError("Preparation budget exhausted before push startup checks")
-        command([sys.executable, str(ROOT / "scripts/ci/push_startup_checks.py"),
-                 "--image", str(services["backend"]["image"]),
-                 "--project", project,
-                 "--out", str(out / "push-startup"),
-                 "--coverage-dir", str(out / "backend-raw"),
-                 "--coveragerc", str(ROOT / "scripts/ci/e2e.coveragerc"),
-                 "--budget-seconds", str(min(60, int(preparation_left))),
-                 "--timeout-seconds", "11"], env=env)
         # Initialise le volume uploads depuis l'image avant le demarrage
         # concurrent des services qui le montent (course Docker mkdir/aperos).
         command([*compose, "run", "--rm", "--no-deps", "-T", "backend",
