@@ -158,7 +158,7 @@ def main() -> int:
             for event_id in event_ids:
                 HEARTBEAT_PATH.touch()
                 try:
-                    terminal = dispatch_discussion_pushes(event_id)
+                    terminal = dispatch_discussion_pushes(event_id, consumer="worker2")
                 except Exception:
                     registry.record_failure(event_id, time.monotonic())
                     errors += 1

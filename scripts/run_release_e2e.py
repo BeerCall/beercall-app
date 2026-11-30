@@ -292,6 +292,7 @@ def main():
             "APP_ENV": "test",
             "FIREBASE_CREDENTIALS_PATH": "",
             "E2E_PUSH_SINK_URL": sink_url,
+            "E2E_PUSH_OBSERVER_DIR": "/coverage",
             "DATABASE_URL": database_url,
             "PYTHONUNBUFFERED": "1",
         },
@@ -385,6 +386,7 @@ def main():
             service["stop_grace_period"] = "30s"
         if name == "backend":
             service.setdefault("environment", {})["E2E_PUSH_SINK_URL"] = sink_url
+            service.setdefault("environment", {})["E2E_PUSH_OBSERVER_DIR"] = "/coverage"
             service.setdefault("env_file", []).append(str(sink_env_file))
     for name, service in services.items():
         image = (args.backend_image if name in {"migrate", "backend", "beer_worker", "daily_worker",
