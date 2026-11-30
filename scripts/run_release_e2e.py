@@ -178,9 +178,9 @@ def command(args, capture_output=False, **kwargs):
             raise RuntimeError("command process group cleanup did not complete")
         raise
     if reader is not None:
-        reader.join(timeout=10)
+        deadline = time.monotonic() + COMMAND_CLEANUP_TIMEOUT_SECONDS
+        reader.join(timeout=min(2, max(0.0, deadline - time.monotonic())))
         if reader.is_alive():
-            deadline = time.monotonic() + COMMAND_CLEANUP_TIMEOUT_SECONDS
             cleaned = _kill_owned_group(process, deadline)
             reader.join(timeout=max(0.0, deadline - time.monotonic()))
             if not cleaned or reader.is_alive():
@@ -263,9 +263,9 @@ class ConsumerMonitor:
             if not cleaned or reader.is_alive():
                 raise RuntimeError("consumer monitor inspection cleanup did not complete")
             raise
-        reader.join(timeout=2)
+        deadline = time.monotonic() + MONITOR_INSPECTION_CLEANUP_SECONDS
+        reader.join(timeout=min(2, max(0.0, deadline - time.monotonic())))
         if reader.is_alive():
-            deadline = time.monotonic() + MONITOR_INSPECTION_CLEANUP_SECONDS
             cleaned = _kill_owned_group(process, deadline)
             reader.join(timeout=max(0.0, deadline - time.monotonic()))
             if not cleaned or reader.is_alive():
