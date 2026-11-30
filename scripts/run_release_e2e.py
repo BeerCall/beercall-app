@@ -100,6 +100,30 @@ def _drain_output(stream, capture):
             pass
 
 
+def _kill_owned_group(process):
+    """Kill the tree created by this runner; bounded, never broad."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                       capture_output=True, timeout=10)
+    else:
+        # start_new_session makes the child its own session/group leader: the
+        # pid is the group id even after the leader has already exited.
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except (PermissionError, OSError):
+            try:
+                process.kill()
+            except OSError:
+                pass
+    try:
+        process.wait(timeout=10)
+        return True
+    except subprocess.TimeoutExpired:
+        return False
+
+
 def command(args, capture_output=False, **kwargs):
     print("+", " ".join(map(str, args)), flush=True)
     timeout = max(1, DEADLINE - time.monotonic()) if DEADLINE else 120
@@ -124,6 +148,8 @@ def command(args, capture_output=False, **kwargs):
         while True:
             if CONSUMER_MONITOR is not None and CONSUMER_MONITOR.is_blocking():
                 raise RuntimeError("Required push consumer monitoring failed")
+            if capture is not None and capture.broken:
+                raise RuntimeError("command output exceeded the bounded capture limit")
             if DEADLINE and not enough_host_memory():
                 raise MemoryError("Available PC memory below 768 MiB: aborting isolated E2E load")
             remaining = expires - time.monotonic()
@@ -135,26 +161,28 @@ def command(args, capture_output=False, **kwargs):
             except subprocess.TimeoutExpired:
                 continue
     except BaseException:
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True, timeout=10)
-        else:
-            try:
-                os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                process.kill()
-        process.wait(timeout=10)
+        cleaned = _kill_owned_group(process)
         if reader is not None:
             reader.join(timeout=MONITOR_STOP_JOIN_SECONDS)
+        if not cleaned or (reader is not None and reader.is_alive()):
+            raise RuntimeError("command process group cleanup did not complete")
         raise
     if reader is not None:
         reader.join(timeout=10)
         if reader.is_alive():
-            raise RuntimeError("command output drain did not stop")
+            cleaned = _kill_owned_group(process)
+            reader.join(timeout=MONITOR_STOP_JOIN_SECONDS)
+            if not cleaned or reader.is_alive():
+                raise RuntimeError("command output drain did not stop")
     if capture is not None and capture.broken:
         raise RuntimeError("command output exceeded the bounded capture limit")
     if code:
         raise subprocess.CalledProcessError(code, args)
     return subprocess.CompletedProcess(args, code, capture.text() if capture is not None else None)
+
+
+class _MonitorCancelled(Exception):
+    """Intentional monitor shutdown; never recorded as a consumer failure."""
 
 
 class ConsumerMonitor:
@@ -185,18 +213,6 @@ class ConsumerMonitor:
             budget = min(budget, max(0.5, DEADLINE - time.monotonic()))
         return budget
 
-    def _kill(self, process):
-        if os.name != "nt":
-            try:
-                os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-                return
-            except (ProcessLookupError, PermissionError, OSError):
-                pass
-        try:
-            process.kill()
-        except OSError:
-            pass
-
     def _run(self, args):
         """One bounded inspection; cancellable within MONITOR_POLL_SECONDS."""
         if self._stop.is_set():
@@ -219,6 +235,8 @@ class ConsumerMonitor:
             while True:
                 if self._stop.is_set():
                     raise _MonitorCancelled("consumer monitor cancelled")
+                if capture.broken:
+                    raise RuntimeError("consumer monitor inspection output exceeded its bound")
                 remaining = expires - time.monotonic()
                 if remaining <= 0:
                     raise RuntimeError("consumer monitor inspection timed out")
@@ -228,16 +246,17 @@ class ConsumerMonitor:
                 except subprocess.TimeoutExpired:
                     continue
         except BaseException:
-            self._kill(process)
-            try:
-                process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                pass
+            cleaned = _kill_owned_group(process)
             reader.join(timeout=2)
+            if not cleaned or reader.is_alive():
+                raise RuntimeError("consumer monitor inspection cleanup did not complete")
             raise
         reader.join(timeout=2)
         if reader.is_alive():
-            raise RuntimeError("consumer monitor inspection drain did not stop")
+            cleaned = _kill_owned_group(process)
+            reader.join(timeout=2)
+            if not cleaned or reader.is_alive():
+                raise RuntimeError("consumer monitor inspection drain did not stop")
         if capture.broken:
             raise RuntimeError("consumer monitor inspection output exceeded its bound")
         if process.returncode != 0:
