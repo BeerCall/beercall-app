@@ -23,7 +23,10 @@ REQUIRED_CONSUMER_SERVICES = ("backend", "notification-relay-2", "notification-s
 MONITOR_INTERVAL_SECONDS = 1.5
 MONITOR_INSPECT_TIMEOUT_SECONDS = 5
 MONITOR_POLL_SECONDS = 0.2
+# Monitor cleanup shares one deadline and stays below the stop join (5 s).
 MONITOR_STOP_JOIN_SECONDS = 5
+MONITOR_INSPECTION_CLEANUP_SECONDS = 4
+COMMAND_CLEANUP_TIMEOUT_SECONDS = 10
 MONITOR_OUTPUT_LIMIT_BYTES = 64 * 1024
 MONITOR_EVIDENCE_NAME = "consumer-monitor.json"
 COMMAND_CAPTURE_LIMIT_BYTES = 4 * 1024 * 1024
@@ -100,11 +103,17 @@ def _drain_output(stream, capture):
             pass
 
 
-def _kill_owned_group(process):
-    """Kill the tree created by this runner; bounded, never broad."""
+def _kill_owned_group(process, deadline):
+    """Kill the tree created by this runner within one shared deadline."""
+    if deadline - time.monotonic() <= 0:
+        return False
     if os.name == "nt":
-        subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                       capture_output=True, timeout=10)
+        try:
+            subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                           capture_output=True,
+                           timeout=max(0.1, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            return False
     else:
         # start_new_session makes the child its own session/group leader: the
         # pid is the group id even after the leader has already exited.
@@ -118,7 +127,7 @@ def _kill_owned_group(process):
             except OSError:
                 pass
     try:
-        process.wait(timeout=10)
+        process.wait(timeout=max(0.1, deadline - time.monotonic()))
         return True
     except subprocess.TimeoutExpired:
         return False
@@ -161,17 +170,19 @@ def command(args, capture_output=False, **kwargs):
             except subprocess.TimeoutExpired:
                 continue
     except BaseException:
-        cleaned = _kill_owned_group(process)
+        deadline = time.monotonic() + COMMAND_CLEANUP_TIMEOUT_SECONDS
+        cleaned = _kill_owned_group(process, deadline)
         if reader is not None:
-            reader.join(timeout=MONITOR_STOP_JOIN_SECONDS)
+            reader.join(timeout=max(0.0, deadline - time.monotonic()))
         if not cleaned or (reader is not None and reader.is_alive()):
             raise RuntimeError("command process group cleanup did not complete")
         raise
     if reader is not None:
         reader.join(timeout=10)
         if reader.is_alive():
-            cleaned = _kill_owned_group(process)
-            reader.join(timeout=MONITOR_STOP_JOIN_SECONDS)
+            deadline = time.monotonic() + COMMAND_CLEANUP_TIMEOUT_SECONDS
+            cleaned = _kill_owned_group(process, deadline)
+            reader.join(timeout=max(0.0, deadline - time.monotonic()))
             if not cleaned or reader.is_alive():
                 raise RuntimeError("command output drain did not stop")
     if capture is not None and capture.broken:
@@ -246,15 +257,17 @@ class ConsumerMonitor:
                 except subprocess.TimeoutExpired:
                     continue
         except BaseException:
-            cleaned = _kill_owned_group(process)
-            reader.join(timeout=2)
+            deadline = time.monotonic() + MONITOR_INSPECTION_CLEANUP_SECONDS
+            cleaned = _kill_owned_group(process, deadline)
+            reader.join(timeout=max(0.0, deadline - time.monotonic()))
             if not cleaned or reader.is_alive():
                 raise RuntimeError("consumer monitor inspection cleanup did not complete")
             raise
         reader.join(timeout=2)
         if reader.is_alive():
-            cleaned = _kill_owned_group(process)
-            reader.join(timeout=2)
+            deadline = time.monotonic() + MONITOR_INSPECTION_CLEANUP_SECONDS
+            cleaned = _kill_owned_group(process, deadline)
+            reader.join(timeout=max(0.0, deadline - time.monotonic()))
             if not cleaned or reader.is_alive():
                 raise RuntimeError("consumer monitor inspection drain did not stop")
         if capture.broken:
