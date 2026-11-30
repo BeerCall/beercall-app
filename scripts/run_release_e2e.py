@@ -815,6 +815,20 @@ def main():
         builds = [name for name in ["migrate", "frontend", "avatar-renderer"] if "build" in services[name]]
         if builds:
             command([*compose, "build", *builds], env=env)
+        # Closed startup negatives on the same candidate backend image, after
+        # the watchdog exists and before any normal service starts. The helper
+        # is self-bounded (<= 60 s) and stays inside the preparation budget.
+        preparation_left = DEADLINE - time.monotonic() - 900
+        if preparation_left < 30:
+            raise TimeoutError("Preparation budget exhausted before push startup checks")
+        command([sys.executable, str(ROOT / "scripts/ci/push_startup_checks.py"),
+                 "--image", str(services["backend"]["image"]),
+                 "--project", project,
+                 "--out", str(out / "push-startup"),
+                 "--coverage-dir", str(out / "backend-raw"),
+                 "--coveragerc", str(ROOT / "scripts/ci/e2e.coveragerc"),
+                 "--budget-seconds", str(min(60, int(preparation_left))),
+                 "--timeout-seconds", "11"], env=env)
         # Initialise le volume uploads depuis l'image avant le demarrage
         # concurrent des services qui le montent (course Docker mkdir/aperos).
         command([*compose, "run", "--rm", "--no-deps", "-T", "backend",
