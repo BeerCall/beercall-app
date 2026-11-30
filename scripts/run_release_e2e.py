@@ -22,6 +22,11 @@ CONSUMER_MONITOR = None
 REQUIRED_CONSUMER_SERVICES = ("backend", "notification-relay-2", "notification-sink")
 MONITOR_INTERVAL_SECONDS = 1.5
 MONITOR_INSPECT_TIMEOUT_SECONDS = 5
+MONITOR_POLL_SECONDS = 0.2
+MONITOR_STOP_JOIN_SECONDS = 5
+MONITOR_OUTPUT_LIMIT_BYTES = 64 * 1024
+MONITOR_EVIDENCE_NAME = "consumer-monitor.json"
+COMMAND_CAPTURE_LIMIT_BYTES = 4 * 1024 * 1024
 
 def enough_host_memory():
     if os.name != "nt":
@@ -47,16 +52,73 @@ RELEASE_SCENARIOS = 54
 EXCLUDED_SPECS = {"world-probe.spec.ts"}
 
 
+class _BoundedCapture:
+    """Accumulate output under a hard cap; overflow is an explicit failure."""
+
+    def __init__(self, limit):
+        self._limit = limit
+        self._chunks = []
+        self._size = 0
+        self._broken = False
+
+    def feed(self, chunk):
+        if self._broken:
+            return
+        self._size += len(chunk)
+        if self._size > self._limit:
+            self._broken = True
+            self._chunks = []
+            return
+        self._chunks.append(chunk)
+
+    def break_capture(self):
+        self._broken = True
+        self._chunks = []
+
+    @property
+    def broken(self):
+        return self._broken
+
+    def text(self):
+        return "".join(self._chunks)
+
+
+def _drain_output(stream, capture):
+    """Drain a child pipe while it runs, so it can never block on a full pipe."""
+    try:
+        while True:
+            chunk = stream.read(8192)
+            if not chunk:
+                break
+            capture.feed(chunk)
+    except Exception:
+        capture.break_capture()
+    finally:
+        try:
+            stream.close()
+        except Exception:
+            pass
+
+
 def command(args, capture_output=False, **kwargs):
     print("+", " ".join(map(str, args)), flush=True)
     timeout = max(1, DEADLINE - time.monotonic()) if DEADLINE else 120
     if os.name != "nt":
         kwargs.setdefault("start_new_session", True)
+    capture = None
+    reader = None
     if capture_output:
         kwargs.setdefault("stdout", subprocess.PIPE)
         kwargs.setdefault("stderr", subprocess.STDOUT)
         kwargs.setdefault("text", True)
+        capture = _BoundedCapture(COMMAND_CAPTURE_LIMIT_BYTES)
     process = subprocess.Popen(list(map(str, args)), **kwargs)
+    if capture is not None:
+        reader = threading.Thread(
+            target=_drain_output, args=(process.stdout, capture),
+            name="command-output", daemon=True,
+        )
+        reader.start()
     try:
         expires = time.monotonic() + timeout
         while True:
@@ -81,11 +143,18 @@ def command(args, capture_output=False, **kwargs):
             except (ProcessLookupError, PermissionError):
                 process.kill()
         process.wait(timeout=10)
+        if reader is not None:
+            reader.join(timeout=MONITOR_STOP_JOIN_SECONDS)
         raise
+    if reader is not None:
+        reader.join(timeout=10)
+        if reader.is_alive():
+            raise RuntimeError("command output drain did not stop")
+    if capture is not None and capture.broken:
+        raise RuntimeError("command output exceeded the bounded capture limit")
     if code:
         raise subprocess.CalledProcessError(code, args)
-    output = process.stdout.read() if capture_output and process.stdout is not None else None
-    return subprocess.CompletedProcess(args, code, output)
+    return subprocess.CompletedProcess(args, code, capture.text() if capture is not None else None)
 
 
 class ConsumerMonitor:
@@ -102,20 +171,78 @@ class ConsumerMonitor:
         self._thread = None
         self._active = True
         self._failure = None
+        self._evidence_failure = None
         self._baseline = {}
         self._final = {}
         self._samples = 0
         self._started_at = time.time()
         self._ended_at = None
+        self._stop_started = False
+
+    def _inspection_budget(self):
+        budget = MONITOR_INSPECT_TIMEOUT_SECONDS
+        if DEADLINE is not None:
+            budget = min(budget, max(0.5, DEADLINE - time.monotonic()))
+        return budget
+
+    def _kill(self, process):
+        if os.name != "nt":
+            try:
+                os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+                return
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        try:
+            process.kill()
+        except OSError:
+            pass
 
     def _run(self, args):
-        result = subprocess.run(
-            args, env=self._env, capture_output=True, text=True,
-            timeout=MONITOR_INSPECT_TIMEOUT_SECONDS,
+        """One bounded inspection; cancellable within MONITOR_POLL_SECONDS."""
+        if self._stop.is_set():
+            raise _MonitorCancelled("consumer monitor cancelled")
+        popen_args = {}
+        if os.name != "nt":
+            popen_args["start_new_session"] = True
+        capture = _BoundedCapture(MONITOR_OUTPUT_LIMIT_BYTES)
+        process = subprocess.Popen(
+            args, env=self._env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, **popen_args,
         )
-        if result.returncode != 0:
+        reader = threading.Thread(
+            target=_drain_output, args=(process.stdout, capture),
+            name="consumer-inspect", daemon=True,
+        )
+        reader.start()
+        try:
+            expires = time.monotonic() + self._inspection_budget()
+            while True:
+                if self._stop.is_set():
+                    raise _MonitorCancelled("consumer monitor cancelled")
+                remaining = expires - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError("consumer monitor inspection timed out")
+                try:
+                    process.wait(timeout=min(MONITOR_POLL_SECONDS, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        except BaseException:
+            self._kill(process)
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+            reader.join(timeout=2)
+            raise
+        reader.join(timeout=2)
+        if reader.is_alive():
+            raise RuntimeError("consumer monitor inspection drain did not stop")
+        if capture.broken:
+            raise RuntimeError("consumer monitor inspection output exceeded its bound")
+        if process.returncode != 0:
             raise RuntimeError("consumer monitor inspection failed")
-        return result.stdout
+        return capture.text()
 
     def _service_id(self, service):
         ids = [line.strip() for line in self._run(
@@ -127,28 +254,49 @@ class ConsumerMonitor:
 
     def _inspect_service(self, service):
         container_id = self._service_id(service)
-        state_format = (
-            '{{json .State}}|{{.RestartCount}}|'
-            '{{index .Config.Labels "com.docker.compose.project"}}|'
-            '{{index .Config.Labels "com.docker.compose.service"}}'
+        # Closed projection only: no .State, Health.Log or Config.Env.
+        fields = (
+            '{{json .Id}}|'
+            '{{json (index .Config.Labels "com.docker.compose.project")}}|'
+            '{{json (index .Config.Labels "com.docker.compose.service")}}|'
+            '{{json .State.Running}}|'
+            '{{if .State.Health}}{{json .State.Health.Status}}{{else}}"none"{{end}}|'
+            '{{json .State.ExitCode}}|'
+            '{{json .RestartCount}}|'
+            '{{json .State.StartedAt}}'
         )
-        output = self._run(["docker", "inspect", "--format", state_format, container_id]).strip()
-        parts = output.split("|")
-        if len(parts) != 4:
+        output = self._run(["docker", "inspect", "--format", fields, container_id]).strip()
+        raw = output.split("|")
+        if len(raw) != 8:
             raise RuntimeError("consumer monitor inspection shape invalid")
-        state = json.loads(parts[0])
-        restart_count = int(parts[1])
-        if parts[2] != self._project or parts[3] != service:
-            raise RuntimeError(f"consumer monitor {service} ownership invalid")
-        health = (state.get("Health") or {}).get("Status")
-        exit_code = state.get("ExitCode")
-        if state.get("Running") is not True or health != "healthy" or exit_code not in (0, None):
+        try:
+            values = [json.loads(item) for item in raw]
+        except ValueError:
+            raise RuntimeError("consumer monitor inspection shape invalid")
+        reported_id, project_label, service_label, running, health, exit_code, restart_count, started_at = values
+        if not isinstance(reported_id, str) or reported_id != container_id:
+            raise RuntimeError("consumer monitor identity invalid")
+        if project_label != self._project or service_label != service:
+            raise RuntimeError("consumer monitor ownership invalid")
+        if running is not True or health != "healthy":
             raise RuntimeError(f"consumer monitor {service} is not running healthy")
-        return {"id": container_id, "restart": restart_count}
+        if exit_code != 0:
+            raise RuntimeError(f"consumer monitor {service} exited")
+        if isinstance(restart_count, bool) or not isinstance(restart_count, int) or restart_count < 0:
+            raise RuntimeError(f"consumer monitor {service} restart counter invalid")
+        if not isinstance(started_at, str) or not started_at:
+            raise RuntimeError(f"consumer monitor {service} start time invalid")
+        # StartedAt distinguishes a replacement even when RestartCount is unchanged.
+        return {"id": reported_id, "restart": restart_count, "started": started_at}
 
     def _inspect_all(self):
         with self._inspect_lock:
-            return {service: self._inspect_service(service) for service in REQUIRED_CONSUMER_SERVICES}
+            current = {}
+            for service in REQUIRED_CONSUMER_SERVICES:
+                if self._stop.is_set():
+                    raise _MonitorCancelled("consumer monitor cancelled")
+                current[service] = self._inspect_service(service)
+            return current
 
     def _fail(self, error):
         with self._lock:
@@ -158,12 +306,17 @@ class ConsumerMonitor:
 
     def _compare(self, current):
         for service, baseline in self._baseline.items():
-            observed = current.get(service)
-            if observed != baseline:
+            if current.get(service) != baseline:
                 raise RuntimeError(f"consumer monitor {service} changed or restarted")
 
     def start(self):
-        self._baseline = self._inspect_all()
+        try:
+            self._baseline = self._inspect_all()
+        except _MonitorCancelled:
+            raise
+        except Exception as error:
+            self._fail(error)
+            raise
         self._thread = threading.Thread(target=self._loop, name="consumer-monitor", daemon=True)
         self._thread.start()
 
@@ -174,11 +327,14 @@ class ConsumerMonitor:
                 self._compare(current)
                 with self._lock:
                     self._samples += 1
+            except _MonitorCancelled:
+                return
             except Exception as error:
                 self._fail(error)
                 return
 
     def check_final(self):
+        """Synchronous last snapshot; called before any intentional stop."""
         with self._lock:
             failure = self._failure
         if failure:
@@ -186,6 +342,12 @@ class ConsumerMonitor:
         try:
             current = self._inspect_all()
             self._compare(current)
+        except _MonitorCancelled:
+            with self._lock:
+                failure = self._failure
+            if failure:
+                raise RuntimeError(failure)
+            raise RuntimeError("consumer monitor cancelled before final check")
         except Exception as error:
             self._fail(error)
             raise
@@ -195,38 +357,51 @@ class ConsumerMonitor:
             failure = self._failure
         if failure:
             raise RuntimeError(failure)
+        print("CONSUMER MONITOR FINAL: three push consumers still running healthy", flush=True)
 
     def is_blocking(self):
         with self._lock:
             return self._active and self._failure is not None
 
     def stop(self):
+        """Consolidate the monitor state once; later calls reuse the verdict."""
         with self._lock:
+            first = not self._stop_started
+            self._stop_started = True
             self._active = False
-            failure = self._failure
         self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=6)
-            if self._thread.is_alive():
-                with self._lock:
-                    if self._failure is None:
-                        self._failure = "consumer monitor did not stop in time"
+        if first:
+            if self._thread is not None:
+                self._thread.join(timeout=MONITOR_STOP_JOIN_SECONDS)
+            # Re-read after the bounded join: a failure found during join counts.
+            with self._lock:
+                if self._thread is not None and self._thread.is_alive() and self._failure is None:
+                    self._failure = "consumer monitor did not stop in time"
+                self._ended_at = time.time()
                 failure = self._failure
-        self._ended_at = time.time()
-        evidence = {
-            "started_at": self._started_at,
-            "ended_at": self._ended_at,
-            "samples": self._samples,
-            "baseline": self._baseline,
-            "final": self._final,
-            "failure": failure,
-        }
-        try:
-            (self._out / "consumer-monitor.json").write_text(
-                json.dumps(evidence, separators=(",", ":")), encoding="utf-8"
-            )
-        except Exception:
-            raise RuntimeError("consumer monitor evidence write failed")
+            evidence = {
+                "started_at": self._started_at,
+                "ended_at": self._ended_at,
+                "samples": self._samples,
+                "baseline": self._baseline,
+                "final": self._final,
+                "failure": failure,
+            }
+            try:
+                (self._out / MONITOR_EVIDENCE_NAME).write_text(
+                    json.dumps(evidence, separators=(",", ":")), encoding="utf-8"
+                )
+                evidence_failure = None
+            except Exception:
+                evidence_failure = "consumer monitor evidence write failed"
+            with self._lock:
+                self._evidence_failure = evidence_failure
+        else:
+            with self._lock:
+                failure = self._failure
+                evidence_failure = self._evidence_failure
+        if evidence_failure:
+            raise RuntimeError(evidence_failure)
         if failure:
             raise RuntimeError(failure)
 
@@ -639,10 +814,12 @@ def main():
     finally:
         done.set()
         heartbeat.unlink(missing_ok=True)
+        monitor_failure = None
         if monitor is not None:
             try:
                 monitor.stop()
             except Exception as error:
+                monitor_failure = error
                 print(f"Surveillance des consommateurs incomplète : {error}", file=sys.stderr)
         try:
             if started:
@@ -653,6 +830,9 @@ def main():
             # Keep the env file until compose has logged/stopped the project.
             sink_env_file.unlink(missing_ok=True)
             subprocess.run(["docker", "rm", "-f", guard], capture_output=True, timeout=15)
+        # A late monitor or evidence failure must never end as exit 0, even here.
+        if monitor_failure is not None:
+            raise monitor_failure
 
 
 if __name__ == "__main__":
