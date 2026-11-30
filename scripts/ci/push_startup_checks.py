@@ -5,11 +5,13 @@ that the release runner has just built or selected. Each container starts the
 real Uvicorn application entrypoint (``uvicorn main:app``) under the campaign
 coverage wrapper, with ``--network none`` and a synthetic env file.
 
-Every case must exit non-zero with the expected ``SinkConfigurationError``
-category before a successful startup. A timeout, an OOM kill, another import
-error or an exit code of zero fails the preflight. Only closed receipts are
-written: no raw logs, no environment dump and no secret value is stored or
-printed.
+A closed baseline provides only what the real import chain needs before the push
+guard (disposable JWT key, empty credentials, valid app options); each case then
+overlays exactly one invalid push setting. Every case must exit non-zero with
+the expected ``SinkConfigurationError`` category before a successful startup. A
+timeout, an OOM kill, another import error or an exit code of zero fails the
+preflight. Only closed receipts are written: no raw logs, no environment dump
+and no secret value is stored or printed.
 """
 from __future__ import annotations
 
@@ -26,13 +28,27 @@ PROJECT_RE = re.compile(r"beercall-release-e2e-[0-9a-f]{10}")
 LABEL_TEST = "beercall.test"
 LABEL_VALUE = "release-e2e"
 POLL_SECONDS = 0.2
-DOCKER_TIMEOUT_SECONDS = 5.0
-CLEANUP_TIMEOUT_SECONDS = 2.0
 TOTAL_BUDGET_SECONDS = 60
 CASE_TIMEOUT_SECONDS = 11
+CLEANUP_RESERVE_SECONDS = 2.0
+IMAGE_INSPECT_TIMEOUT_SECONDS = 5.0
 MAX_LOG_LINES = 200
-SECRET_PLACEHOLDER = "__synthetic_secret__"
+SECRET_PLACEHOLDER = "__synthetic_sink_secret__"
+JWT_PLACEHOLDER = "__synthetic_jwt_key__"
 SINK_URL = "http://notification-sink:8766/deliver"
+
+# Minimal synthetic baseline: enough to pass the real import chain up to the
+# push guard (core.config requires BEERCALL_SECRET_KEY, APP_ENV and a compatible
+# PHOTO_DETECTOR_MODE). Credentials stay empty; no host or production env is
+# inherited and the env file is the only source.
+BASELINE_ENV = {
+    "BEERCALL_SECRET_KEY": JWT_PLACEHOLDER,
+    "APP_ENV": "test",
+    "PHOTO_DETECTOR_MODE": "yolo",
+    "E2E_PUSH_SINK_URL": "",
+    "PUSH_SINK_SECRET": "",
+    "FIREBASE_CREDENTIALS_PATH": "",
+}
 
 STATE_FORMAT = "{{.State.Status}}|{{.State.ExitCode}}|{{.State.OOMKilled}}"
 LABEL_FORMAT = (
@@ -91,9 +107,12 @@ class _ContainerMissing(Exception):
 
 
 def _run_docker(args, deadline):
-    timeout = max(0.5, min(DOCKER_TIMEOUT_SECONDS, deadline - time.monotonic()))
+    """Run one Docker command with the remaining deadline, never re-armed."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired(args, 0)
     return subprocess.run(
-        ["docker", *args], capture_output=True, text=True, timeout=timeout,
+        ["docker", *args], capture_output=True, text=True, timeout=remaining,
     )
 
 
@@ -125,14 +144,11 @@ def _state(name, deadline):
 
 
 def _wait_exited(name, deadline):
-    expires = time.monotonic() + max(1.0, deadline - time.monotonic())
-    while time.monotonic() < expires:
-        status, exit_code, oom = _state(
-            name, time.monotonic() + min(DOCKER_TIMEOUT_SECONDS, 2.0)
-        )
+    while time.monotonic() < deadline:
+        status, exit_code, oom = _state(name, deadline)
         if status in {"exited", "dead"}:
             return exit_code, oom
-        time.sleep(POLL_SECONDS)
+        time.sleep(min(POLL_SECONDS, max(0.0, deadline - time.monotonic())))
     raise subprocess.TimeoutExpired("docker", 0)
 
 
@@ -151,11 +167,15 @@ def _logs(name, deadline):
     return (result.stdout or "") + (result.stderr or "")
 
 
-def _write_env_file(path, case, synthetic_secret):
+def _write_env_file(path, case, sink_secret, jwt_key):
+    values = dict(BASELINE_ENV)
+    values.update(case["env"])
     lines = []
-    for key, value in case["env"].items():
+    for key, value in values.items():
         if value == SECRET_PLACEHOLDER:
-            value = synthetic_secret
+            value = sink_secret
+        elif value == JWT_PLACEHOLDER:
+            value = jwt_key
         lines.append(f"{key}={value}")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     try:
@@ -209,12 +229,18 @@ def _remove_owned(name, project, deadline):
     return True, None
 
 
-def run_case(case, image, image_id, project, out, coverage_dir, coveragerc,
-             case_timeout, deadline):
-    name = f"{project}-push-startup-{case['name']}-{secrets.token_hex(3)}"
-    env_file = out / f".env-{case['name']}"
-    record = {
+def _receipt(out, case, record):
+    path = out / f"{case['name']}.json"
+    path.write_text(
+        json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _record(case, image_ref, image_id):
+    return {
         "case": case["name"],
+        "image": image_ref,
         "image_id": image_id,
         "outcome": "fail",
         "reason": None,
@@ -225,12 +251,22 @@ def run_case(case, image, image_id, project, out, coverage_dir, coveragerc,
         "category_match": False,
         "cleanup_ok": False,
     }
+
+
+def run_case(case, image_ref, image_id, project, out, coverage_dir, coveragerc,
+             case_timeout, global_deadline):
+    name = f"{project}-push-startup-{case['name']}-{secrets.token_hex(3)}"
+    env_file = out / f".env-{case['name']}"
+    record = _record(case, image_ref, image_id)
     started = time.monotonic()
-    logs = ""
-    match = None
+    # One work envelope per case, fixed now: launch, wait, inspect and logs.
+    # The cleanup reserve stays inside the global budget and is never re-armed.
+    work_deadline = min(started + case_timeout, global_deadline - CLEANUP_RESERVE_SECONDS)
     try:
-        _write_env_file(env_file, case, secrets.token_hex(32))
-        remaining = min(case_timeout, max(1.0, deadline - time.monotonic() - 1.0))
+        if work_deadline - started < 1.0:
+            record["reason"] = "budget_exhausted"
+            return record
+        _write_env_file(env_file, case, secrets.token_hex(32), secrets.token_hex(32))
         created = _run_docker(
             [
                 "run", "-d", "--name", name, "--pull", "never",
@@ -245,28 +281,31 @@ def run_case(case, image, image_id, project, out, coverage_dir, coveragerc,
                 "-e", "COVERAGE_RCFILE=/e2e.coveragerc",
                 "-v", f"{coverage_dir}:/coverage",
                 "-v", f"{coveragerc}:/e2e.coveragerc:ro",
-                image,
+                image_id,
                 "python", "-m", "coverage", "run", "-m", "uvicorn", "main:app",
                 "--host", "0.0.0.0", "--port", "8000",
             ],
-            time.monotonic() + remaining,
+            work_deadline,
         )
         if created.returncode != 0:
             raise RuntimeError("container start failed")
         try:
-            exit_code, oom = _wait_exited(name, deadline - 1.0)
+            exit_code, oom = _wait_exited(name, work_deadline)
         except subprocess.TimeoutExpired:
-            _kill(name, time.monotonic() + CLEANUP_TIMEOUT_SECONDS)
-            try:
-                _, exit_code, oom = _state(name, time.monotonic() + CLEANUP_TIMEOUT_SECONDS)
-            except Exception:
-                exit_code, oom = None, None
+            _kill(name, work_deadline)
+            exit_code, oom = None, None
+            logs = ""
+            if work_deadline - time.monotonic() > 0:
+                try:
+                    _, exit_code, oom = _state(name, work_deadline)
+                except Exception:
+                    exit_code, oom = None, None
+                logs = _logs(name, work_deadline)
             record["exit_code"] = exit_code
             record["oom_killed"] = oom
-            logs = _logs(name, time.monotonic() + CLEANUP_TIMEOUT_SECONDS)
-            match = TRACE_RE.search(logs)
-            startup_seen = any(marker.lower() in logs.lower() for marker in STARTUP_MARKERS)
+            startup_seen = any(marker.lower() in logs.lower() for marker in STARTUP_MARKERS) if logs else False
             record["startup_complete_seen"] = startup_seen
+            match = TRACE_RE.search(logs) if logs else None
             record["category_match"] = bool(match and match.group(1).strip() == case["expected"])
             if oom:
                 record["reason"] = "oom"
@@ -277,7 +316,10 @@ def run_case(case, image, image_id, project, out, coverage_dir, coveragerc,
             return record
         record["exit_code"] = exit_code
         record["oom_killed"] = oom
-        logs = _logs(name, time.monotonic() + CLEANUP_TIMEOUT_SECONDS)
+        logs = _logs(name, work_deadline) if work_deadline - time.monotonic() > 0 else ""
+        if not logs:
+            record["reason"] = "logs_unavailable"
+            return record
         match = TRACE_RE.search(logs)
         startup_seen = any(marker.lower() in logs.lower() for marker in STARTUP_MARKERS)
         record["startup_complete_seen"] = startup_seen
@@ -290,10 +332,10 @@ def run_case(case, image, image_id, project, out, coverage_dir, coveragerc,
     except Exception:
         record["reason"] = "inspection_failure"
     finally:
-        record["duration_ms"] = int((time.monotonic() - started) * 1000)
-        cleanup_ok, cleanup_reason = _remove_owned(
-            name, project, time.monotonic() + CLEANUP_TIMEOUT_SECONDS
+        cleanup_deadline = min(
+            global_deadline, time.monotonic() + CLEANUP_RESERVE_SECONDS
         )
+        cleanup_ok, cleanup_reason = _remove_owned(name, project, cleanup_deadline)
         record["cleanup_ok"] = cleanup_ok
         if not cleanup_ok and record["reason"] is None:
             record["reason"] = cleanup_reason
@@ -305,11 +347,8 @@ def run_case(case, image, image_id, project, out, coverage_dir, coveragerc,
             if record["reason"] is None:
                 record["reason"] = "env_cleanup_failed"
                 record["outcome"] = "fail"
-        receipt = out / f"{case['name']}.json"
-        receipt.write_text(
-            json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n",
-            encoding="utf-8",
-        )
+        record["duration_ms"] = int((time.monotonic() - started) * 1000)
+        _receipt(out, case, record)
     return record
 
 
@@ -337,18 +376,23 @@ def main(argv=None):
 
     deadline = time.monotonic() + args.budget_seconds
     args.out.mkdir(parents=True, exist_ok=True)
+    image_deadline = min(
+        deadline, time.monotonic() + IMAGE_INSPECT_TIMEOUT_SECONDS
+    )
     try:
-        image_id = _image_id(args.image, deadline)
+        image_id = _image_id(args.image, image_deadline)
     except Exception:
         print("push-startup: candidate image unavailable", file=sys.stderr)
         return 2
 
     results = []
     for case in CASES:
-        if deadline - time.monotonic() < 5:
-            results.append({
-                "case": case["name"], "outcome": "fail", "reason": "budget_exhausted",
-            })
+        if deadline - time.monotonic() < 4.0:
+            record = _record(case, args.image, image_id)
+            record["reason"] = "budget_exhausted"
+            record["duration_ms"] = 0
+            _receipt(args.out, case, record)
+            results.append(record)
             continue
         results.append(run_case(
             case, args.image, image_id, args.project, args.out,
