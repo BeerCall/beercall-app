@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import signal
 import socket
 import subprocess
 import sys
@@ -17,6 +18,10 @@ import time
 from urllib.parse import urlsplit
 
 DEADLINE = None
+CONSUMER_MONITOR = None
+REQUIRED_CONSUMER_SERVICES = ("backend", "notification-relay-2", "notification-sink")
+MONITOR_INTERVAL_SECONDS = 1.5
+MONITOR_INSPECT_TIMEOUT_SECONDS = 5
 
 def enough_host_memory():
     if os.name != "nt":
@@ -42,13 +47,21 @@ RELEASE_SCENARIOS = 54
 EXCLUDED_SPECS = {"world-probe.spec.ts"}
 
 
-def command(args, **kwargs):
+def command(args, capture_output=False, **kwargs):
     print("+", " ".join(map(str, args)), flush=True)
     timeout = max(1, DEADLINE - time.monotonic()) if DEADLINE else 120
+    if os.name != "nt":
+        kwargs.setdefault("start_new_session", True)
+    if capture_output:
+        kwargs.setdefault("stdout", subprocess.PIPE)
+        kwargs.setdefault("stderr", subprocess.STDOUT)
+        kwargs.setdefault("text", True)
     process = subprocess.Popen(list(map(str, args)), **kwargs)
     try:
         expires = time.monotonic() + timeout
         while True:
+            if CONSUMER_MONITOR is not None and CONSUMER_MONITOR.is_blocking():
+                raise RuntimeError("Required push consumer monitoring failed")
             if DEADLINE and not enough_host_memory():
                 raise MemoryError("Available PC memory below 768 MiB: aborting isolated E2E load")
             remaining = expires - time.monotonic()
@@ -63,12 +76,16 @@ def command(args, **kwargs):
         if os.name == "nt":
             subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True, timeout=10)
         else:
-            process.kill()
+            try:
+                os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                process.kill()
         process.wait(timeout=10)
         raise
     if code:
         raise subprocess.CalledProcessError(code, args)
-    return subprocess.CompletedProcess(args, code)
+    output = process.stdout.read() if capture_output and process.stdout is not None else None
+    return subprocess.CompletedProcess(args, code, output)
 
 
 def playwright_cli(frontend):
@@ -115,10 +132,10 @@ def release_specs(frontend):
 def lock_recipe(frontend, specs, env):
     """Fail before running if the recipe no longer contains the locked scenario count."""
     args = [spec.relative_to(frontend).as_posix() for spec in specs]
-    listed = subprocess.check_output(
+    listed = command(
         playwright_test(frontend, "--list", *args),
-        cwd=frontend, env=env, text=True,
-    )
+        cwd=frontend, env=env, capture_output=True,
+    ).stdout
     match = re.search(r"Total: (\d+) tests? in (\d+) files?", listed)
     if not match:
         raise ValueError("Playwright --list n'a pas produit de total exploitable")
@@ -150,7 +167,7 @@ def verify_results(report):
     print(f"RELEASE RESULTS VERIFIED: {len(tests)} scénarios réussis", flush=True)
 
 
-def run_recipe_and_reports(frontend, specs, env, compose, out):
+def run_recipe_and_reports(frontend, specs, env, compose, out, monitor):
     """Collect partial coverage even on a red recipe, without masking its error."""
     recipe_error = None
     try:
@@ -160,6 +177,16 @@ def run_recipe_and_reports(frontend, specs, env, compose, out):
     except Exception as error:
         recipe_error = error
     try:
+        try:
+            monitor.check_final()
+        except Exception as error:
+            if recipe_error is None:
+                recipe_error = error
+        try:
+            monitor.stop()
+        except Exception as error:
+            if recipe_error is None:
+                recipe_error = error
         command([*compose, "stop", "backend", "beer_worker", "daily_worker", "avatar-sprite-worker",
                  "notification-relay-2"], env=env)
         # A fresh one-shot container combines only the API/worker data files.
@@ -201,7 +228,7 @@ def cleanup(compose, env, out, config, failed):
 
 
 def main():
-    global DEADLINE
+    global DEADLINE, CONSUMER_MONITOR
     if os.name == "nt":
         # Children (Playwright/Chromium) inherit two logical CPUs and low priority.
         import ctypes
@@ -406,6 +433,7 @@ def main():
     config.chmod(0o600)
     compose = ["docker", "compose", "-p", project, "-f", str(config)]
     started = False
+    monitor = None
     guard = project + "-watchdog"
     lease = out / "lease"
     lease.mkdir()
@@ -442,13 +470,18 @@ def main():
         command([*compose, "run", "--rm", "--no-deps", "-T", "backend",
                  "python", "-c", "print('uploads volume ready')"], env=env)
         command([*compose, "up", "-d", "--wait", "--wait-timeout", "240"], env=env)
-        cid = subprocess.check_output([*compose, "ps", "-q", "backend"], env=env, text=True).strip()
+        # The three required push consumers must remain the same healthy containers
+        # from before seeding through the last check before intentional stop.
+        monitor = ConsumerMonitor(compose, env, out, project)
+        monitor.start()
+        CONSUMER_MONITOR = monitor
+        cid = command([*compose, "ps", "-q", "backend"], env=env, capture_output=True).stdout.strip()
         # Also updates a reused image's fixture, never its application modules.
         command(["docker", "cp", backend / "scripts/seed_fluidite_demo.py", cid + ":/app/scripts/seed_fluidite_demo.py"], env=env)
         command([*compose, "exec", "-T", "backend", "python", "scripts/seed_fluidite_demo.py", "--compact"], env=env)
         command([*compose, "exec", "-T", "backend", "python", "-c",
                  "from db.database import SessionLocal; from models.user import User; d=SessionLocal(); d.query(User).filter(User.id==1).update({'capsules':3750}); d.commit(); d.close()"], env=env)
-        front_cid = subprocess.check_output([*compose, "ps", "-q", "frontend"], env=env, text=True).strip()
+        front_cid = command([*compose, "ps", "-q", "frontend"], env=env, capture_output=True).stdout.strip()
         command(["docker", "cp", front_cid + ":/usr/share/nginx/html/.", out / "sw-build"])
         env.update(FLUIDITE_BASE_URL=f"http://127.0.0.1:{args.port}", FLUIDITE_BACKEND_CONTAINER=cid,
                    FLUIDITE_RUN_DIR=str(out / "playwright"), FLUIDITE_COVERAGE_DIR=str(out / "front-raw"),
@@ -459,10 +492,15 @@ def main():
         lock_recipe(frontend, specs, env)
         if DEADLINE - time.monotonic() < 900:
             raise TimeoutError("Preparation exceeded five minutes; no browser campaign started")
-        run_recipe_and_reports(frontend, specs, env, compose, out)
+        run_recipe_and_reports(frontend, specs, env, compose, out, monitor)
     finally:
         done.set()
         heartbeat.unlink(missing_ok=True)
+        if monitor is not None:
+            try:
+                monitor.stop()
+            except Exception as error:
+                print(f"Surveillance des consommateurs incomplète : {error}", file=sys.stderr)
         try:
             if started:
                 cleanup(compose, env, out, config, failed=sys.exc_info()[0] is not None)
