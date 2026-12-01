@@ -16,6 +16,8 @@ Retry policy is **local to this process** (same 5 failures / 300 s shape as the
 API relay, but a separate budget, never claimed as a shared registry):
 
 * ``True`` from the dispatcher: the event is terminal here, local state purged.
+* ``PushDispatchBusy``: a concurrent consumer holds the row; neutral contention,
+  no local failure and no success reset.
 * ``False``: one local failure; after 5 consecutive failures the event is
   excluded before the SQL ``LIMIT 20`` for 300 s, so it cannot block healthy
   events (head-of-line protection).
@@ -37,7 +39,7 @@ from sqlalchemy import inspect
 
 from db.database import SessionLocal, engine
 from models.realtime_event import RealtimeEvent
-from services.discussion_pushes import dispatch_discussion_pushes
+from services.discussion_pushes import PushDispatchBusy, dispatch_discussion_pushes
 
 SUPPORTED_KINDS = ("photo_comment_v1", "apero_invitation_v1")
 BATCH_SIZE = 20
@@ -159,6 +161,9 @@ def main() -> int:
                 HEARTBEAT_PATH.touch()
                 try:
                     terminal = dispatch_discussion_pushes(event_id, consumer="worker2")
+                except PushDispatchBusy:
+                    # Contention is neutral: no failure, no success reset.
+                    continue
                 except Exception:
                     registry.record_failure(event_id, time.monotonic())
                     errors += 1
