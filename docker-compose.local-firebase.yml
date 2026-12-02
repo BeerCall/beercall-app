@@ -21,6 +21,9 @@ services:
       - "/opt/firebase/app/firebase.json"
       - "--non-interactive"
     user: "1000:1000"
+    # ROOT reste en lecture seule ; seul /tmp (tmpfs) est inscriptible, y compris
+    # le répertoire courant de la CLI (logs debug) et son HOME.
+    working_dir: /tmp
     read_only: true
     tmpfs:
       - /tmp

@@ -16,7 +16,7 @@ ENV FIREBASE_EMULATORS_PATH=/opt/firebase/emulators \
     CI=true \
     HOME=/tmp/home
 
-RUN mkdir -p /opt/firebase/emulators /opt/firebase/app /tmp/home
+RUN mkdir -p /opt/firebase/emulators /opt/firebase/app /tmp/home /tmp/work
 
 COPY firebase.json .firebaserc database.rules.json /opt/firebase/app/
 
@@ -25,7 +25,11 @@ WORKDIR /opt/firebase/app
 RUN firebase setup:emulators:database \
     && chown -R node:node /opt/firebase
 
-USER node
-WORKDIR /opt/firebase/app
 
+USER node
+# Répertoire courant inscriptible (tmpfs /tmp) : la CLI y écrit ses logs.
+WORKDIR /tmp/work
+
+ENTRYPOINT ["firebase"]
 CMD ["emulators:start", "--only", "auth,database", "--project", "demo-beercall-local", "--config", "/opt/firebase/app/firebase.json", "--non-interactive"]
+
