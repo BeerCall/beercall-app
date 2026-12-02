@@ -29,7 +29,7 @@ RUN HOME=/tmp/build firebase setup:emulators:database \
 USER node
 ENV HOME=/tmp
 # Répertoire courant inscriptible (tmpfs /tmp) : la CLI y écrit ses logs.
-WORKDIR /tmp/work
+WORKDIR /tmp
 
 ENTRYPOINT ["firebase"]
 CMD ["emulators:start", "--only", "auth,database", "--project", "demo-beercall-local", "--config", "/opt/firebase/app/firebase.json", "--non-interactive"]
