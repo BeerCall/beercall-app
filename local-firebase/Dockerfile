@@ -13,20 +13,21 @@ RUN npm install -g --no-fund --no-audit "firebase-tools@${FIREBASE_TOOLS_VERSION
 
 ENV FIREBASE_EMULATORS_PATH=/opt/firebase/emulators \
     FIREBASE_CLI_DISABLE_UPDATE_CHECK=true \
-    CI=true \
-    HOME=/tmp
+    CI=true
 
 RUN mkdir -p /opt/firebase/emulators /opt/firebase/app /tmp/work
 
 COPY firebase.json .firebaserc database.rules.json /opt/firebase/app/
 
 # JAR RTDB pré-téléchargé à la construction : aucun egress Cloud au runtime.
+# HOME de construction séparé puis supprimé : /tmp reste propre pour l'utilisateur node.
 WORKDIR /opt/firebase/app
-RUN firebase setup:emulators:database \
-    && chown -R node:node /opt/firebase
-
+RUN HOME=/tmp/build firebase setup:emulators:database \
+    && chown -R node:node /opt/firebase \
+    && rm -rf /tmp/build /tmp/.config
 
 USER node
+ENV HOME=/tmp
 # Répertoire courant inscriptible (tmpfs /tmp) : la CLI y écrit ses logs.
 WORKDIR /tmp/work
 
