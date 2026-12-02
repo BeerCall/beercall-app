@@ -57,6 +57,15 @@ services:
   backend:
     networks:
       - firebase-internal
+    environment:
+      # Mode local strict : émulateurs uniquement, aucun credential Google/Cloud.
+      - APP_ENV=local
+      - FIREBASE_LOCAL_MODE=true
+      - FIREBASE_PROJECT_ID=demo-beercall-local
+      - FIREBASE_AUTH_EMULATOR_HOST=firebase:9099
+      - FIREBASE_DATABASE_EMULATOR_HOST=firebase:9000
+      - FIREBASE_CREDENTIALS_PATH=
+      - GOOGLE_APPLICATION_CREDENTIALS=
 
 networks:
   firebase-internal:
