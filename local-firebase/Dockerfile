@@ -27,6 +27,11 @@ RUN HOME=/tmp/build firebase setup:emulators:database \
     && rm -rf /tmp/build /tmp/.config
 
 USER node
+# firebase-tools 15 requires Java 21. Keep the cached tool layer; take the
+# runtime from the official Temurin image rather than adding third-party apt.
+COPY --from=eclipse-temurin:21-jre-jammy /opt/java/openjdk /opt/java/openjdk21
+ENV JAVA_HOME=/opt/java/openjdk21 \
+    PATH=/opt/java/openjdk21/bin:${PATH}
 ENV HOME=/tmp
 # Répertoire courant inscriptible (tmpfs /tmp) : la CLI y écrit ses logs.
 WORKDIR /tmp
