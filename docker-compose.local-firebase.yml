@@ -31,6 +31,7 @@ services:
       # Règles versionnées, montées en lecture seule : un changement de règles C
       # ne nécessite pas de reconstruire l'image des outils.
       - ./local-firebase/database.rules.json:/opt/firebase/app/database.rules.json:ro
+      - ./local-firebase/firebase.json:/opt/firebase/app/firebase.json:ro
     environment:
       - JAVA_TOOL_OPTIONS=-Xmx384m
       - GCLOUD_PROJECT=demo-beercall-local
