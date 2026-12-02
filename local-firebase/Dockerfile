@@ -15,7 +15,7 @@ ENV FIREBASE_EMULATORS_PATH=/opt/firebase/emulators \
     FIREBASE_CLI_DISABLE_UPDATE_CHECK=true \
     CI=true
 
-RUN mkdir -p /opt/firebase/emulators /opt/firebase/app /tmp/work
+RUN mkdir -p /opt/firebase/emulators /opt/firebase/app
 
 COPY firebase.json .firebaserc database.rules.json /opt/firebase/app/
 
