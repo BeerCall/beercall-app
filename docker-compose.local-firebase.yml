@@ -1,0 +1,56 @@
+# Overlay local optionnel : émulateurs Firebase (Auth + RTDB) derrière le Nginx existant.
+# Utilisation (lot ultérieur, après budget Sol) :
+#   docker compose -f docker-compose.yml -f docker-compose.local-https.yml \
+#                  -f docker-compose.override.yml -f docker-compose.local-firebase.yml \
+#                  -p beercall-app up -d --build firebase
+# Sans ce fichier, la pile locale principale reste inchangée.
+
+services:
+  firebase:
+    build:
+      context: ./local-firebase
+    image: beercall-local-firebase:15.37.0
+    container_name: beercall_firebase
+    command:
+      - "emulators:start"
+      - "--only"
+      - "auth,database"
+      - "--project"
+      - "demo-beercall-local"
+      - "--config"
+      - "/opt/firebase/app/firebase.json"
+      - "--non-interactive"
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    environment:
+      - JAVA_TOOL_OPTIONS=-Xmx384m
+      - GCLOUD_PROJECT=demo-beercall-local
+      - FIREBASE_EMULATORS_PATH=/opt/firebase/emulators
+      - FIREBASE_CLI_DISABLE_UPDATE_CHECK=true
+      - CI=true
+      - HOME=/tmp/home
+    cpus: 1.0
+    mem_limit: 768m
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - firebase-internal
+
+  nginx_beercall:
+    ports:
+      - "9099:9099"
+      - "9443:9443"
+    volumes:
+      - ./local-firebase/nginx.local-firebase.conf:/etc/nginx/conf.d/local-firebase.conf:ro
+    networks:
+      - firebase-internal
+
+  backend:
+    networks:
+      - firebase-internal
+
+networks:
+  firebase-internal:
+    internal: true
