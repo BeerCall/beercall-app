@@ -32,4 +32,3 @@ WORKDIR /tmp/work
 
 ENTRYPOINT ["firebase"]
 CMD ["emulators:start", "--only", "auth,database", "--project", "demo-beercall-local", "--config", "/opt/firebase/app/firebase.json", "--non-interactive"]
-
