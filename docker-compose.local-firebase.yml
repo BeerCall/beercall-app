@@ -37,7 +37,7 @@ services:
       - FIREBASE_EMULATORS_PATH=/opt/firebase/emulators
       - FIREBASE_CLI_DISABLE_UPDATE_CHECK=true
       - CI=true
-      - HOME=/tmp/home
+      - HOME=/tmp
     cpus: 1.0
     mem_limit: 768m
     security_opt:
