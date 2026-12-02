@@ -1,6 +1,89 @@
 {
   "rules": {
     ".read": false,
-    ".write": false
+    ".write": false,
+
+    "acl": {
+      ".read": false,
+      ".write": false,
+      "users": {
+        "$uid": {
+          ".read": false,
+          ".write": false
+        }
+      }
+    },
+
+    "squads": {
+      "$squadId": {
+        "messages": {
+          ".read": "auth != null && root.child('acl/users/'+auth.uid+'/valid_until_ms').val() > now && root.child('acl/users/'+auth.uid+'/squads/'+$squadId).val() === true",
+          ".indexOn": ["timestamp"],
+          "$messageId": {
+            ".write": "auth != null && root.child('acl/users/'+auth.uid+'/valid_until_ms').val() > now && root.child('acl/users/'+auth.uid+'/squads/'+$squadId).val() === true && !data.exists() && newData.hasChildren(['text','userId','username','timestamp']) && newData.child('userId').val() === auth.uid && newData.child('username').val() === root.child('acl/users/'+auth.uid+'/username').val() && !newData.child('reactions').exists()",
+            "text": {
+              ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 2000"
+            },
+            "userId": {
+              ".validate": "newData.isString() && newData.val() === auth.uid"
+            },
+            "username": {
+              ".validate": "newData.isString() && newData.val() === root.child('acl/users/'+auth.uid+'/username').val()"
+            },
+            "timestamp": {
+              ".validate": "newData.isNumber() && newData.val() <= now + 300000 && newData.val() >= now - 300000"
+            },
+            "beerCallId": {
+              ".validate": "newData.isString()"
+            },
+            "$other": {
+              ".validate": false
+            },
+            "reactions": {
+              "$reactorId": {
+                ".write": "auth != null && $reactorId === auth.uid && root.child('acl/users/'+auth.uid+'/valid_until_ms').val() > now && root.child('acl/users/'+auth.uid+'/squads/'+$squadId).val() === true && root.child('squads/'+$squadId+'/messages/'+$messageId+'/userId').exists() && root.child('squads/'+$squadId+'/messages/'+$messageId+'/text').exists()",
+                ".validate": "newData.isString() && newData.val().matches(/^(cheers|laugh|heart|surprise|oops|bravo)$/)"
+              }
+            }
+          }
+        },
+
+        "beer-calls": {
+          "$beerCallId": {
+            "messages": {
+              ".read": "auth != null && root.child('acl/users/'+auth.uid+'/valid_until_ms').val() > now && root.child('acl/users/'+auth.uid+'/squads/'+$squadId).val() === true && root.child('acl/users/'+auth.uid+'/aperos/'+$squadId+'/'+$beerCallId).val() === true",
+              ".indexOn": ["timestamp"],
+              "$messageId": {
+                ".write": "auth != null && root.child('acl/users/'+auth.uid+'/valid_until_ms').val() > now && root.child('acl/users/'+auth.uid+'/squads/'+$squadId).val() === true && root.child('acl/users/'+auth.uid+'/aperos/'+$squadId+'/'+$beerCallId).val() === true && !data.exists() && newData.hasChildren(['text','userId','username','timestamp','beerCallId']) && newData.child('userId').val() === auth.uid && newData.child('username').val() === root.child('acl/users/'+auth.uid+'/username').val() && newData.child('beerCallId').val() === $beerCallId && !newData.child('reactions').exists()",
+                "text": {
+                  ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 2000"
+                },
+                "userId": {
+                  ".validate": "newData.isString() && newData.val() === auth.uid"
+                },
+                "username": {
+                  ".validate": "newData.isString() && newData.val() === root.child('acl/users/'+auth.uid+'/username').val()"
+                },
+                "timestamp": {
+                  ".validate": "newData.isNumber() && newData.val() <= now + 300000 && newData.val() >= now - 300000"
+                },
+                "beerCallId": {
+                  ".validate": "newData.isString() && newData.val() === $beerCallId"
+                },
+                "$other": {
+                  ".validate": false
+                },
+                "reactions": {
+                  "$reactorId": {
+                    ".write": "auth != null && $reactorId === auth.uid && root.child('acl/users/'+auth.uid+'/valid_until_ms').val() > now && root.child('acl/users/'+auth.uid+'/squads/'+$squadId).val() === true && root.child('acl/users/'+auth.uid+'/aperos/'+$squadId+'/'+$beerCallId).val() === true && root.child('squads/'+$squadId+'/beer-calls/'+$beerCallId+'/messages/'+$messageId+'/userId').exists() && root.child('squads/'+$squadId+'/beer-calls/'+$beerCallId+'/messages/'+$messageId+'/text').exists()",
+                    ".validate": "newData.isString() && newData.val().matches(/^(cheers|laugh|heart|surprise|oops|bravo)$/)"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
   }
 }
