@@ -1,4 +1,4 @@
-"""Run the current 66 browser scenarios on a disposable, instrumented release.
+"""Run the current 67 browser scenarios on a disposable, instrumented release.
 
 Never uses production credentials, bind-mounted uploads or the personal demo DB.
 Coverage scopes are those of the existing frontend report scripts, unchanged.
@@ -52,7 +52,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # 44 historical scenarios + 7 isolated apéro-grouping scenarios (14c-1)
 # + 3 discussion notification scenarios (C1-C3)
 # + 6 apero invitation scenarios (I1-I6) = 60.
-RELEASE_SCENARIOS = 66
+RELEASE_SCENARIOS = 67
 EXCLUDED_SPECS = {"world-probe.spec.ts"}
 
 
@@ -480,23 +480,23 @@ def release_specs(frontend):
     return selected
 
 
-def lock_recipe(frontend, specs, env):
-    """Fail before running if the recipe no longer contains the locked scenario count."""
+def lock_recipe(frontend, specs, env, expected, shard):
+    """Fail before running if the shard no longer contains its locked scenario count."""
     args = [spec.relative_to(frontend).as_posix() for spec in specs]
     listed = command(
-        playwright_test(frontend, "--list", *args),
+        playwright_test(frontend, "--list", f"--shard={shard}", *args),
         cwd=frontend, env=env, capture_output=True,
     ).stdout
     match = re.search(r"Total: (\d+) tests? in (\d+) files?", listed)
     if not match:
         raise ValueError("Playwright --list n'a pas produit de total exploitable")
     tests, files = int(match.group(1)), int(match.group(2))
-    if tests != RELEASE_SCENARIOS:
-        raise ValueError(f"Recette de release modifiée : {tests} scénarios dans {files} fichiers, attendu {RELEASE_SCENARIOS}")
-    print(f"RELEASE RECIPE LOCKED: {tests} scénarios dans {files} fichiers", flush=True)
+    if tests != expected:
+        raise ValueError(f"Recette de shard {shard} modifiée : {tests} scénarios dans {files} fichiers, attendu {expected}")
+    print(f"RELEASE RECIPE LOCKED shard={shard}: {tests} scénarios dans {files} fichiers", flush=True)
 
 
-def verify_results(report):
+def verify_results(report, expected):
     """A listed test is not necessarily executed: skips/expected failures are red."""
     data = json.loads(report.read_text(encoding="utf-8"))
     tests = []
@@ -508,23 +508,23 @@ def verify_results(report):
             visit(child)
 
     visit(data)
-    if data.get("errors") or len(tests) != RELEASE_SCENARIOS:
-        raise ValueError("Rapport E2E incomplet ou erreurs globales Playwright")
+    if data.get("errors") or len(tests) != expected:
+        raise ValueError(f"Rapport E2E incomplet ou erreurs globales Playwright ({len(tests)}/{expected})")
     for test in tests:
         results = test.get("results", [])
         if (test.get("expectedStatus") != "passed" or test.get("status") != "expected"
                 or len(results) != 1 or results[0].get("status") != "passed"):
-            raise ValueError(f"Les {RELEASE_SCENARIOS} scénarios doivent réussir sans skip, échec attendu ni retry")
+            raise ValueError(f"Les {expected} scénarios du shard doivent réussir sans skip, échec attendu ni retry")
     print(f"RELEASE RESULTS VERIFIED: {len(tests)} scénarios réussis", flush=True)
 
 
-def run_recipe_and_reports(frontend, specs, env, compose, out, monitor):
+def run_recipe_and_reports(frontend, specs, env, compose, out, monitor, expected, shard, coverage_gate):
     """Collect partial coverage even on a red recipe, without masking its error."""
     recipe_error = None
     try:
-        command(playwright_test(frontend, *[spec.relative_to(frontend).as_posix() for spec in specs]),
+        command(playwright_test(frontend, f"--shard={shard}", *[spec.relative_to(frontend).as_posix() for spec in specs]),
                 cwd=frontend, env=env)
-        verify_results(out / "playwright/report.json")
+        verify_results(out / "playwright/report.json", expected)
     except Exception as error:
         recipe_error = error
     try:
@@ -546,7 +546,10 @@ def run_recipe_and_reports(frontend, specs, env, compose, out, monitor):
         remap_front(out / "front-raw", frontend)
         command(["node", frontend / "scripts/fluidite/coverage-report.mjs", out / "front-raw", frontend / "src", out / "front-report"], env=env)
         command(["node", frontend / "scripts/fluidite/backend-coverage-report.mjs", out / "backend-raw/coverage.json", out / "backend-report.json"], env=env)
-        gate(json.loads((out / "front-report/coverage-summary.json").read_text()), json.loads((out / "backend-report.json").read_text()))
+        if coverage_gate:
+            gate(json.loads((out / "front-report/coverage-summary.json").read_text()), json.loads((out / "backend-report.json").read_text()))
+        else:
+            print("E2E COVERAGE shard: gate deferre au job de fusion", flush=True)
     except Exception as error:
         if recipe_error is None:
             raise
@@ -600,9 +603,16 @@ def main():
     parser.add_argument("--renderer-image", help="Pinned local renderer image, no rebuild")
     parser.add_argument("--frontend-build", type=Path, help="Fresh instrumented build to serve read-only on the isolated frontend")
     parser.add_argument("--preparation-seconds", type=int, default=300)
+    parser.add_argument("--shard-index", type=int, default=1)
+    parser.add_argument("--shard-total", type=int, default=1)
+    parser.add_argument("--no-gate", action="store_true", help="Coverage gate deferred to the merge job")
     args = parser.parse_args()
     if not 1 <= args.preparation_seconds <= 300:
         raise ValueError("Preparation budget must be between 1 and 300 seconds")
+    if args.shard_total < 1 or not 1 <= args.shard_index <= args.shard_total:
+        raise ValueError("Invalid shard index/total")
+    shard = f"{args.shard_index}/{args.shard_total}"
+    expected = RELEASE_SCENARIOS // args.shard_total + (1 if args.shard_index <= RELEASE_SCENARIOS % args.shard_total else 0)
     if args.frontend_build and not (args.frontend_build / "index.html").is_file():
         raise ValueError("Fresh frontend build missing index.html")
     if not 1024 <= args.port <= 65535:
@@ -623,6 +633,13 @@ def main():
     config = out / "compose.json"
     env = dict(os.environ)
     env["FLUIDITE_TEST_SECRET"] = secrets.token_hex(32)
+    tls_dir = out / "tls"
+    tls_dir.mkdir()
+    command(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+             "-keyout", str(tls_dir / "server.key"), "-out", str(tls_dir / "server.crt"),
+             "-days", "1", "-subj", "/CN=127.0.0.1",
+             "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost"])
+    env["BEERCALL_E2E_TLS_DIR"] = str(tls_dir)
     # Resolve the already versioned local-test topology, then confine every
     # source, image, volume and port to this new release-test project.
     base = json.loads(subprocess.check_output(["docker", "compose", "-f", str(ROOT / "docker-compose.fluidite-test.yml"),
@@ -843,10 +860,10 @@ def main():
         # Tests write their existing screenshots here; never the shared checkout.
         (frontend.parent / ".openchamber/screenshots").mkdir(parents=True, exist_ok=True)
         specs = release_specs(frontend)
-        lock_recipe(frontend, specs, env)
+        lock_recipe(frontend, specs, env, expected, shard)
         if DEADLINE - time.monotonic() < 900:
             raise TimeoutError("Preparation exceeded five minutes; no browser campaign started")
-        run_recipe_and_reports(frontend, specs, env, compose, out, monitor)
+        run_recipe_and_reports(frontend, specs, env, compose, out, monitor, expected, shard, not args.no_gate)
     finally:
         done.set()
         heartbeat.unlink(missing_ok=True)

@@ -129,8 +129,12 @@ jobs:
     name: E2E browser (Chromium)
     # Playwright 1.58.2 (pinned by the frontend and its renderer image) does not
     # support Chromium on ubuntu-26.04, which ubuntu-latest now resolves to.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
@@ -175,24 +179,59 @@ jobs:
       # The historical e2e/ suite stays in the repository as evidence; its
       # replacement map is docs/reviews/e2e-recipe-11c-2026-11-13.md.
       - name: Run current release recipe with E2E coverage gate
-        run: python3 scripts/run_release_e2e.py --output "$RUNNER_TEMP/release-e2e" --port 5180
+        run: python3 scripts/run_release_e2e.py --output "$RUNNER_TEMP/release-e2e" --port 5180 --shard-index ${{ matrix.shard }} --shard-total 2 --no-gate
       - name: Upload release recipe diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: release-recipe
+          name: release-e2e-shard-${{ matrix.shard }}
           path: |
+            ${{ runner.temp }}/release-e2e/front-raw/
+            ${{ runner.temp }}/release-e2e/backend-raw/
             ${{ runner.temp }}/release-e2e/front-report/coverage-summary.json
             ${{ runner.temp }}/release-e2e/backend-report.json
             ${{ runner.temp }}/release-e2e/playwright/report.json
-            ${{ runner.temp }}/release-e2e/playwright/html-report/
             ${{ runner.temp }}/release-e2e/compose.log
-            ${{ runner.temp }}/release-e2e/consumer-monitor.json
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 7
 
+  e2e-coverage:
+    name: E2E coverage merge and gate
+    needs: [e2e-browser]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: beercall-frontend/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install coverage tooling
+        run: |
+          python -m pip install coverage==7.17.2
+          cd beercall-frontend
+          npm ci --legacy-peer-deps
+      - name: Download shard 1 coverage
+        uses: actions/download-artifact@v4
+        with:
+          name: release-e2e-shard-1
+          path: shards/1
+      - name: Download shard 2 coverage
+        uses: actions/download-artifact@v4
+        with:
+          name: release-e2e-shard-2
+          path: shards/2
+      - name: Merge shards of this run and gate 75/75
+        run: python3 scripts/ci/merge_e2e_coverage.py --shards shards
+
   deploy:
-    needs: [validate, e2e-browser]
+    needs: [validate, e2e-browser, e2e-coverage]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
