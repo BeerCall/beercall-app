@@ -1,4 +1,4 @@
-"""Run the current 60 browser scenarios on a disposable, instrumented release.
+"""Run the current 66 browser scenarios on a disposable, instrumented release.
 
 Never uses production credentials, bind-mounted uploads or the personal demo DB.
 Coverage scopes are those of the existing frontend report scripts, unchanged.
@@ -52,7 +52,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # 44 historical scenarios + 7 isolated apéro-grouping scenarios (14c-1)
 # + 3 discussion notification scenarios (C1-C3)
 # + 6 apero invitation scenarios (I1-I6) = 60.
-RELEASE_SCENARIOS = 60
+RELEASE_SCENARIOS = 66
 EXCLUDED_SPECS = {"world-probe.spec.ts"}
 
 
@@ -728,6 +728,9 @@ def main():
         elif name == "notification-relay-2":
             service["cpus"] = 0.25
             service["mem_limit"] = "256m"
+        if name == "firebase":
+            service["cpus"] = 1.0
+            service["mem_limit"] = "768m"
         service["labels"] = {"beercall.test": "release-e2e"}
         if name in {"migrate", "backend", "beer_worker", "daily_worker", "avatar-sprite-worker",
                     "notification-sink", "notification-relay-2"}:
@@ -834,7 +837,9 @@ def main():
         command(["docker", "cp", front_cid + ":/usr/share/nginx/html/.", out / "sw-build"])
         env.update(FLUIDITE_BASE_URL=f"http://127.0.0.1:{args.port}", FLUIDITE_BACKEND_CONTAINER=cid,
                    FLUIDITE_RUN_DIR=str(out / "playwright"), FLUIDITE_COVERAGE_DIR=str(out / "front-raw"),
-                   FLUIDITE_SW_BUILD_DIR=str(out / "sw-build"))
+                   FLUIDITE_SW_BUILD_DIR=str(out / "sw-build"),
+                   FLUIDITE_RTDB_URL="http://127.0.0.1:9100",
+                   FLUIDITE_FIREBASE_CONTAINER=f"{project}-firebase-1")
         # Tests write their existing screenshots here; never the shared checkout.
         (frontend.parent / ".openchamber/screenshots").mkdir(parents=True, exist_ok=True)
         specs = release_specs(frontend)

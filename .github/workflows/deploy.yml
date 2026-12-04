@@ -61,6 +61,9 @@ jobs:
           docker compose config --quiet
           docker compose -f docker-compose.e2e.yml config --quiet
           docker compose -f docker-compose.fluidite-test.yml config --quiet
+      - name: Validate migration paths (E8 and E144 to head)
+        run: python3 scripts/ci/migration_paths.py
+
       - name: Validate production topology and avatar rendering files
         run: |
           set -euo pipefail

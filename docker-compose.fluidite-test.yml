@@ -42,6 +42,8 @@ services:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+      firebase:
+        condition: service_healthy
     environment:
       - PYTHONUNBUFFERED=1
       - APP_ENV=test
@@ -49,6 +51,11 @@ services:
       - DATABASE_URL=postgresql+psycopg://beercall:beercall@db_beercall:5432/beercall_fluidite_demo
       - BEERCALL_SECRET_KEY=${FLUIDITE_TEST_SECRET:?required}
       - FIREBASE_CREDENTIALS_PATH=
+      - FIREBASE_LOCAL_MODE=true
+      - FIREBASE_PROJECT_ID=demo-beercall-local
+      - FIREBASE_AUTH_EMULATOR_HOST=firebase:9099
+      - FIREBASE_DATABASE_EMULATOR_HOST=firebase:9000
+      - GOOGLE_APPLICATION_CREDENTIALS=
     volumes:
       - fluidite_uploads:/app/uploads
     command: ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
@@ -154,6 +161,16 @@ services:
         - VITE_FF_PERF_PANEL=${VITE_FF_PERF_PANEL:-}
         - VITE_APP_COMMIT=${VITE_APP_COMMIT:-}
         - VITE_APP_BUILD_TIME=${VITE_APP_BUILD_TIME:-}
+        - VITE_FIREBASE_API_KEY=fake-demo-api-key
+        - VITE_FIREBASE_AUTH_DOMAIN=auth.demo.invalid
+        - VITE_FIREBASE_PROJECT_ID=demo-beercall-local
+        - VITE_FIREBASE_STORAGE_BUCKET=demo.invalid
+        - VITE_FIREBASE_MESSAGING_SENDER_ID=000000000000
+        - VITE_FIREBASE_APP_ID=1:000000000000:web:000000000000000000000000
+        - VITE_FIREBASE_DATABASE_URL=http://127.0.0.1:9100?ns=demo-beercall-local
+        - VITE_FIREBASE_AUTH_EMULATOR_URL=http://127.0.0.1:9101/
+        - VITE_FIREBASE_EMULATORS=true
+        - VITE_FIREBASE_LOCAL_ALLOWED_HOSTS=127.0.0.1,localhost
     restart: unless-stopped
     expose:
       - "80"
@@ -183,6 +200,50 @@ services:
       interval: 5s
       timeout: 5s
       retries: 5
+      start_period: 10s
+    labels:
+      beercall.test: "fluidite-night"
+
+  firebase:
+    build:
+      context: ./local-firebase
+    image: beercall-local-firebase:15.37.0
+    user: "1000:1000"
+    working_dir: /tmp
+    read_only: true
+    tmpfs:
+      - /tmp
+    command:
+      - "emulators:start"
+      - "--only"
+      - "auth,database"
+      - "--project"
+      - "demo-beercall-local"
+      - "--config"
+      - "/opt/firebase/app/firebase.json"
+      - "--non-interactive"
+    environment:
+      - JAVA_TOOL_OPTIONS=-Xmx384m
+      - GCLOUD_PROJECT=demo-beercall-local
+      - FIREBASE_EMULATORS_PATH=/opt/firebase/emulators
+      - FIREBASE_CLI_DISABLE_UPDATE_CHECK=true
+      - CI=true
+      - HOME=/tmp
+    volumes:
+      - ./local-firebase/database.rules.json:/opt/firebase/app/database.rules.json:ro
+      - ./local-firebase/firebase.json:/opt/firebase/app/firebase.json:ro
+    ports:
+      - "127.0.0.1:9100:9000"
+      - "127.0.0.1:9101:9099"
+    cpus: 1.0
+    mem_limit: 768m
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "node", "-e", "const s=require('net').connect(9000,'127.0.0.1');s.on('connect',()=>process.exit(0));s.on('error',()=>process.exit(1));"]
+      interval: 3s
+      timeout: 2s
+      retries: 40
       start_period: 10s
     labels:
       beercall.test: "fluidite-night"
