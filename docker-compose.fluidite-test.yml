@@ -254,7 +254,7 @@ services:
         condition: service_healthy
     volumes:
       - ./local-firebase/nginx.local-firebase.conf:/etc/nginx/conf.d/default.conf:ro
-      - ${BEERCALL_E2E_TLS_DIR}:/etc/nginx/certs:ro
+      - ${BEERCALL_E2E_TLS_DIR:-./local-firebase}:/etc/nginx/certs:ro
     ports:
       - "127.0.0.1:9099:9099"
       - "127.0.0.1:9443:9443"

@@ -480,20 +480,30 @@ def release_specs(frontend):
     return selected
 
 
-def lock_recipe(frontend, specs, env, expected, shard):
-    """Fail before running if the shard no longer contains its locked scenario count."""
+def lock_recipe(frontend, specs, env, shard):
+    """Lock the global recipe (67) then return the actual file-grouped shard count."""
     args = [spec.relative_to(frontend).as_posix() for spec in specs]
+    global_listed = command(
+        playwright_test(frontend, "--list", *args),
+        cwd=frontend, env=env, capture_output=True,
+    ).stdout
+    global_match = re.search(r"Total: (\d+) tests? in (\d+) files?", global_listed)
+    if not global_match:
+        raise ValueError("Playwright --list n'a pas produit de total exploitable")
+    if int(global_match.group(1)) != RELEASE_SCENARIOS:
+        raise ValueError(f"Recette de release modifiée : {global_match.group(1)} scénarios, attendu {RELEASE_SCENARIOS}")
     listed = command(
         playwright_test(frontend, "--list", f"--shard={shard}", *args),
         cwd=frontend, env=env, capture_output=True,
     ).stdout
     match = re.search(r"Total: (\d+) tests? in (\d+) files?", listed)
     if not match:
-        raise ValueError("Playwright --list n'a pas produit de total exploitable")
+        raise ValueError("Playwright --list shard n'a pas produit de total exploitable")
     tests, files = int(match.group(1)), int(match.group(2))
-    if tests != expected:
-        raise ValueError(f"Recette de shard {shard} modifiée : {tests} scénarios dans {files} fichiers, attendu {expected}")
+    if tests <= 0:
+        raise ValueError(f"Shard {shard} vide")
     print(f"RELEASE RECIPE LOCKED shard={shard}: {tests} scénarios dans {files} fichiers", flush=True)
+    return tests
 
 
 def verify_results(report, expected):
@@ -612,7 +622,7 @@ def main():
     if args.shard_total < 1 or not 1 <= args.shard_index <= args.shard_total:
         raise ValueError("Invalid shard index/total")
     shard = f"{args.shard_index}/{args.shard_total}"
-    expected = RELEASE_SCENARIOS // args.shard_total + (1 if args.shard_index <= RELEASE_SCENARIOS % args.shard_total else 0)
+    expected = None
     if args.frontend_build and not (args.frontend_build / "index.html").is_file():
         raise ValueError("Fresh frontend build missing index.html")
     if not 1024 <= args.port <= 65535:
@@ -860,7 +870,7 @@ def main():
         # Tests write their existing screenshots here; never the shared checkout.
         (frontend.parent / ".openchamber/screenshots").mkdir(parents=True, exist_ok=True)
         specs = release_specs(frontend)
-        lock_recipe(frontend, specs, env, expected, shard)
+        expected = lock_recipe(frontend, specs, env, shard)
         if DEADLINE - time.monotonic() < 900:
             raise TimeoutError("Preparation exceeded five minutes; no browser campaign started")
         run_recipe_and_reports(frontend, specs, env, compose, out, monitor, expected, shard, not args.no_gate)
