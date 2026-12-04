@@ -42,7 +42,7 @@
             "reactions": {
               "$reactorId": {
                 ".write": "auth != null && $reactorId === auth.uid && root.child('acl/users/'+auth.uid+'/valid_until_ms').val() > now && root.child('acl/users/'+auth.uid+'/squads/'+$squadId).val() === true && root.child('squads/'+$squadId+'/messages/'+$messageId+'/userId').exists() && root.child('squads/'+$squadId+'/messages/'+$messageId+'/text').exists()",
-                ".validate": "newData.isString() && newData.val().matches(/^(tchin|pinte_dor|gorge_seche|pschitt|faux_col|cul_sec|moustache)$/)"
+                ".validate": "newData.isString() && newData.val().matches(/^(tchin|pinte_dor|gorge_seche|pschitt|faux_col|moustache)$/)"
               }
             }
           }
@@ -76,7 +76,7 @@
                 "reactions": {
                   "$reactorId": {
                     ".write": "auth != null && $reactorId === auth.uid && root.child('acl/users/'+auth.uid+'/valid_until_ms').val() > now && root.child('acl/users/'+auth.uid+'/squads/'+$squadId).val() === true && root.child('acl/users/'+auth.uid+'/aperos/'+$squadId+'/'+$beerCallId).val() === true && root.child('squads/'+$squadId+'/beer-calls/'+$beerCallId+'/messages/'+$messageId+'/userId').exists() && root.child('squads/'+$squadId+'/beer-calls/'+$beerCallId+'/messages/'+$messageId+'/text').exists()",
-                    ".validate": "newData.isString() && newData.val().matches(/^(tchin|pinte_dor|gorge_seche|pschitt|faux_col|cul_sec|moustache)$/)"
+                    ".validate": "newData.isString() && newData.val().matches(/^(tchin|pinte_dor|gorge_seche|pschitt|faux_col|moustache)$/)"
                   }
                 }
               }
