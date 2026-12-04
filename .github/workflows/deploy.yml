@@ -190,7 +190,7 @@ jobs:
             ${{ runner.temp }}/release-e2e/backend-raw/
             ${{ runner.temp }}/release-e2e/front-report/coverage-summary.json
             ${{ runner.temp }}/release-e2e/backend-report.json
-            ${{ runner.temp }}/release-e2e/playwright/report.json
+            ${{ runner.temp }}/release-e2e/playwright/
             ${{ runner.temp }}/release-e2e/compose.log
           if-no-files-found: error
           retention-days: 7
