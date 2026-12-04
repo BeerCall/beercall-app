@@ -179,7 +179,7 @@ jobs:
       # The historical e2e/ suite stays in the repository as evidence; its
       # replacement map is docs/reviews/e2e-recipe-11c-2026-11-13.md.
       - name: Run current release recipe with E2E coverage gate
-        run: python3 scripts/run_release_e2e.py --output "$RUNNER_TEMP/release-e2e" --port 5180 --shard-index ${{ matrix.shard }} --shard-total 2 --no-gate
+        run: python3 scripts/run_release_e2e.py --output "$RUNNER_TEMP/release-e2e" --port 5180 --shard-index ${{ matrix.shard }} --shard-total ${{ strategy.job-total }} --no-gate
       - name: Upload release recipe diagnostics
         if: always()
         uses: actions/upload-artifact@v4
