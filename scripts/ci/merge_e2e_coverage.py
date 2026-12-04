@@ -51,7 +51,10 @@ def main() -> int:
     merged_backend.mkdir(parents=True, exist_ok=True)
 
     total_tests = unexpected = skipped = 0
-    for shard in ("1", "2"):
+    shard_dirs = sorted(p.name for p in args.shards.iterdir() if p.is_dir() and p.name.isdigit())
+    if not shard_dirs:
+        raise SystemExit("NO_SHARDS")
+    for shard in shard_dirs:
         shard_dir = args.shards / shard
         report = shard_dir / "playwright/report.json"
         front = shard_dir / "front-raw"
@@ -90,7 +93,7 @@ def main() -> int:
 
     env = dict(os.environ)
     env["COVERAGE_FILE"] = str(merged / ".coverage")
-    run([sys.executable, "-m", "coverage", "combine", str(merged_backend / "shard1"), str(merged_backend / "shard2")], env=env)
+    run([sys.executable, "-m", "coverage", "combine", *[str(merged_backend / f"shard{s}") for s in shard_dirs]], env=env)
     run([sys.executable, "-m", "coverage", "json", "-o", str(merged / "coverage.json")], env=env)
     run(["node", FRONTEND / "scripts/fluidite/backend-coverage-report.mjs",
          merged / "coverage.json", merged / "backend-report.json"])

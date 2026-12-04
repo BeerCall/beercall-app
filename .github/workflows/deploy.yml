@@ -132,7 +132,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3]
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -227,6 +227,11 @@ jobs:
         with:
           name: release-e2e-shard-2
           path: shards/2
+      - name: Download shard 3 coverage
+        uses: actions/download-artifact@v4
+        with:
+          name: release-e2e-shard-3
+          path: shards/3
       - name: Merge shards of this run and gate 75/75
         run: python3 scripts/ci/merge_e2e_coverage.py --shards shards
 
