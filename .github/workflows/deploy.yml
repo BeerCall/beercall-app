@@ -193,6 +193,8 @@ jobs:
             ${{ runner.temp }}/release-e2e/playwright/
             ${{ runner.temp }}/release-e2e/compose.log
             ${{ runner.temp }}/release-e2e/dispatch.log
+          # backend-raw/.coverage (donnée coverage.py du shard) est un fichier caché.
+          include-hidden-files: true
           if-no-files-found: error
           retention-days: 7
 
