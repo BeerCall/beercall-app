@@ -192,6 +192,7 @@ jobs:
             ${{ runner.temp }}/release-e2e/backend-report.json
             ${{ runner.temp }}/release-e2e/playwright/
             ${{ runner.temp }}/release-e2e/compose.log
+            ${{ runner.temp }}/release-e2e/dispatch.log
           if-no-files-found: error
           retention-days: 7
 

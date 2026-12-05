@@ -548,6 +548,14 @@ def run_recipe_and_reports(frontend, specs, env, compose, out, monitor, expected
         except Exception as error:
             if recipe_error is None:
                 recipe_error = error
+        try:
+            dispatch_log = out / "dispatch.log"
+            with dispatch_log.open("w", encoding="utf-8") as handle:
+                command([*compose, "logs", "--no-color", "--tail", "400", "backend",
+                         "notification-sink", "notification-relay-2"],
+                        env=env, stdout=handle, stderr=subprocess.STDOUT)
+        except Exception as dump_error:
+            print(f"Dump dispatcher indisponible : {dump_error}", file=sys.stderr)
         command([*compose, "stop", "backend", "beer_worker", "daily_worker", "avatar-sprite-worker",
                  "notification-relay-2"], env=env)
         # A fresh one-shot container combines only the API/worker data files.
