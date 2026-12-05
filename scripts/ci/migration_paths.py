@@ -31,10 +31,14 @@ def run(args: list[str], timeout: int = 600) -> None:
 
 def docker_psql(container: str, database: str, sql: str) -> str:
     print("+", f"psql {database}: {sql}", flush=True)
-    return subprocess.run(
-        ["docker", "exec", container, "psql", "-U", "beercall", "-d", database, "-tAc", sql],
-        check=True, capture_output=True, text=True, timeout=60,
-    ).stdout.strip()
+    result = subprocess.run(
+        ["docker", "exec", "-e", "PGPASSWORD=beercall", container, "psql", "-h", "127.0.0.1", "-U", "beercall", "-d", database, "-tAc", sql],
+        capture_output=True, text=True, timeout=60,
+    )
+    if result.returncode != 0:
+        print(result.stderr.strip(), file=sys.stderr, flush=True)
+        raise subprocess.CalledProcessError(result.returncode, result.args)
+    return result.stdout.strip()
 
 
 def main() -> int:
@@ -49,13 +53,17 @@ def main() -> int:
             "-e", "POSTGRES_USER=beercall", "-e", "POSTGRES_PASSWORD=beercall",
             "-e", "POSTGRES_DB=postgres", POSTGRES_IMAGE,
         ])
+        # L'image initialise la base avec un serveur temporaire (socket Unix
+        # seulement) puis redémarre : n'attendre que le serveur définitif, en TCP,
+        # et exiger une vraie requête réussie.
         deadline = time.monotonic() + 120
         while True:
             probe = subprocess.run(
-                ["docker", "exec", pg, "pg_isready", "-U", "beercall", "-d", "postgres"],
+                ["docker", "exec", "-e", "PGPASSWORD=beercall", pg, "psql", "-h", "127.0.0.1", "-U", "beercall",
+                 "-d", "postgres", "-tAc", "select 1"],
                 capture_output=True, text=True, timeout=15,
             )
-            if probe.returncode == 0:
+            if probe.returncode == 0 and probe.stdout.strip() == "1":
                 break
             if time.monotonic() > deadline:
                 raise TimeoutError("PostgreSQL disposable non pret")
