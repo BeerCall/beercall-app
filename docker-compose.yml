@@ -131,6 +131,8 @@ services:
       - DATABASE_URL=postgresql+psycopg://${DB_USER}:${DB_PASSWORD}@db_beercall:5432/${DB_NAME}
       - BEERCALL_SECRET_KEY=${BEERCALL_SECRET_KEY:?required}
       - FIREBASE_CREDENTIALS_PATH=${FIREBASE_CREDENTIALS_PATH:-}
+      # URL RTDB production dédiée à la lecture serveur (vide = fail-closed 503).
+      - FIREBASE_DATABASE_URL=${FIREBASE_DATABASE_URL:-}
     volumes:
       - ./beercall-backend/uploads:/app/uploads
       - ./secrets:/run/secrets:ro
