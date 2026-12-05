@@ -41,7 +41,7 @@ from db.database import SessionLocal, engine
 from models.realtime_event import RealtimeEvent
 from services.discussion_pushes import PushDispatchBusy, dispatch_discussion_pushes
 
-SUPPORTED_KINDS = ("photo_comment_v1", "apero_invitation_v1")
+SUPPORTED_KINDS = ("photo_comment_v1", "apero_invitation_v1", "reaction_notify_v1")
 BATCH_SIZE = 20
 POLL_INTERVAL_SECONDS = 2.0
 FAILURE_THRESHOLD = 5
