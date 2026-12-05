@@ -126,7 +126,7 @@ jobs:
         run: docker compose -f docker-compose.e2e.yml down
 
   e2e-browser:
-    name: E2E browser (Chromium)
+    name: E2E shard
     # Playwright 1.58.2 (pinned by the frontend and its renderer image) does not
     # support Chromium on ubuntu-26.04, which ubuntu-latest now resolves to.
     strategy:
@@ -199,11 +199,20 @@ jobs:
           retention-days: 7
 
   e2e-coverage:
-    name: E2E coverage merge and gate
+    # Contexte requis par la règle de main : agrégat des shards + gate 75/75.
+    name: E2E browser (Chromium)
     needs: [e2e-browser]
+    # Toujours exécuté : un check requis « skipped » serait compté comme réussi.
+    if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
+      - name: Require every E2E shard to succeed
+        run: |
+          if [ "${{ needs.e2e-browser.result }}" != "success" ]; then
+            echo "E2E shards result: ${{ needs.e2e-browser.result }}"
+            exit 1
+          fi
       - uses: actions/checkout@v4
         with:
           submodules: recursive
