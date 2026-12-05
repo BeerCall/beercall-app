@@ -9,6 +9,7 @@ Closed protocol (all response bodies are JSON unless stated otherwise):
 
 * ``GET /health`` -> ``200 {"status": "ok"}`` (no authentication).
 * ``POST /deliver`` with ``{"token", "event_id", "title", "body", "data"}``
+  (plus optional ``"tag"`` and ``"renotify"`` captured together)
   -> ``200 {"status": "accepted"}``
   -> ``200 {"status": "rejected", "reason": "unregistered"|"invalid_request"}``
   -> ``200 {"status": "pending", "category": "authorization"|"firebase_error"}``
@@ -95,7 +96,10 @@ EVENT_ID_RE = re.compile(
 )
 DATA_KEY_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 
-DELIVER_KEYS = frozenset({"token", "event_id", "title", "body", "data"})
+DELIVER_BASE_KEYS = frozenset({"token", "event_id", "title", "body", "data"})
+DELIVER_OPTIONAL_KEYS = frozenset({"tag", "renotify"})
+DELIVER_KEYS = DELIVER_BASE_KEYS | DELIVER_OPTIONAL_KEYS
+TAG_RE = re.compile(r"^[A-Za-z0-9._:-]{1,200}$")
 SCENARIO_KEYS = frozenset({"token", "mode", "delay_ms"})
 MODES = frozenset({
     "accepted",
@@ -338,7 +342,14 @@ class SinkHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "not_found"})
 
     def _deliver(self, payload: dict) -> None:
-        if set(payload) != DELIVER_KEYS:
+        keys = set(payload)
+        if not DELIVER_BASE_KEYS <= keys <= DELIVER_KEYS:
+            self._send_json(200, {"status": "rejected", "reason": "invalid_request"})
+            return
+        presentation = keys & DELIVER_OPTIONAL_KEYS
+        if presentation and presentation != DELIVER_OPTIONAL_KEYS:
+            # A Web Push tag and its renotify flag are captured together or not
+            # at all: no half-recorded presentation.
             self._send_json(200, {"status": "rejected", "reason": "invalid_request"})
             return
 
@@ -372,12 +383,25 @@ class SinkHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"status": "rejected", "reason": "invalid_request"})
                 return
 
+        tag = payload.get("tag")
+        renotify = payload.get("renotify")
+        if presentation:
+            if not isinstance(tag, str) or not TAG_RE.fullmatch(tag):
+                self._send_json(200, {"status": "rejected", "reason": "invalid_request"})
+                return
+            if not isinstance(renotify, bool):
+                self._send_json(200, {"status": "rejected", "reason": "invalid_request"})
+                return
+
         entry = {
             "token": token,
             "event_id": event_id,
             "message": {"title": title, "body": body},
             "data": data,
         }
+        if presentation:
+            entry["tag"] = tag
+            entry["renotify"] = renotify
         # Capture the attempt at reception, before any delay or response, for
         # every simulated mode. An attempt is not an acceptance.
         if not self.server.state.capture(entry):

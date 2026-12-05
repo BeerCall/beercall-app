@@ -17,7 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 FRONTEND = ROOT / "beercall-frontend"
-EXPECTED_SCENARIOS = 67
+EXPECTED_SCENARIOS = 74
 THRESHOLD = 75.0
 
 
