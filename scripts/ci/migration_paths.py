@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BACKEND = ROOT / "beercall-backend"
 POSTGRES_IMAGE = os.environ.get("BEERCALL_E2E_POSTGRES_IMAGE", "postgres:15-alpine")
 BACKEND_IMAGE = "beercall-migration-check-backend:local"
-HEAD = "b49b5f702568"
+HEAD = "c4a9b3e7d210"
 PATHS = (
     ("e8b1f2a3c4d5", "beercall_mig_e8"),
     ("e14476b3707e", "beercall_mig_e144"),
@@ -86,10 +86,10 @@ def main() -> int:
                 pg, database,
                 "select count(*) from information_schema.tables where table_schema='public' "
                 "and table_name in ('reaction_notification_ledger','reaction_operations',"
-                "'chat_message_notification_ledger')",
+                "'chat_message_notification_ledger','bars','user_bar_captures')",
             )
-            if tables != "3":
-                raise RuntimeError(f"{base}->head: tables ledger absentes ({tables})")
+            if tables != "5":
+                raise RuntimeError(f"{base}->head: tables ledger/bardex absentes ({tables})")
             print(f"MIGRATION PATH OK {base} -> {HEAD} ({database})", flush=True)
         return 0
     finally:
