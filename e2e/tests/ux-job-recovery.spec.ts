@@ -123,7 +123,7 @@ for (const activation of ['touch', 'keyboard'] as const) {
     await fileChooser.setFiles({ name: 'fixture.png', mimeType: 'image/png', buffer: Buffer.from(image, 'base64') });
     const heading = page.getByRole('heading', { name: "Valider l'Apéro", exact: true });
     await expect(heading).toBeVisible();
-    const locationInput = page.getByPlaceholder('Ex: Bar Le Central...', { exact: true });
+    const locationInput = page.getByPlaceholder('Ex : Afterwork du vendredi', { exact: true });
     await locationInput.fill('Lieu fixture');
     await page.getByRole('button', { name: "LANCER L'APPEL", exact: true }).tap();
     await expect.poll(() => submitted.length).toBe(1);

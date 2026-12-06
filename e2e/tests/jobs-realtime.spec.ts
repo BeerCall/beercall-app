@@ -120,7 +120,7 @@ async function createBeerCall(page: Page, squadId: number, location: string) {
   const chooser = page.waitForEvent('filechooser');
   await page.getByRole('button', { name: 'Créer un Beer Call', exact: true }).click();
   await (await chooser).setFiles(file);
-  await page.getByPlaceholder('Ex: Bar Le Central...').fill(location);
+  await page.getByPlaceholder('Ex : Afterwork du vendredi').fill(location);
   const accepted = page.waitForResponse(response => response.url().endsWith(`/api/squads/${squadId}/beer-calls/`) && response.request().method() === 'POST');
   const succeeded = page.waitForResponse(async response => response.url().includes(`/api/squads/${squadId}/beer-calls/jobs/`) && response.status() === 200 && (await response.json() as { status: string }).status === 'succeeded');
   await page.getByRole('button', { name: "LANCER L'APPEL", exact: true }).click();
