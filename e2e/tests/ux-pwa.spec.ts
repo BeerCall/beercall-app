@@ -45,10 +45,11 @@ test.describe('PWA & Métadonnées iOS (UI-05)', () => {
     expect(appleIconLinks[0], 'Apple touch icon cible apple-touch-icon-180.png').toContain('/apple-touch-icon-180.png');
     expect(appleIconLinks[0], 'Sizes="180x180" spécifié').toContain('sizes="180x180"');
 
-    // 4. Métadonnées Apple web app
-    expect(html).toMatch(/<meta[^>]+name=["']apple-mobile-web-app-capable["'][^>]+content=["']yes["']/i);
-    expect(html).toMatch(/<meta[^>]+name=["']apple-mobile-web-app-status-bar-style["'][^>]+content=["']black-translucent["']/i);
-    expect(html).toMatch(/<meta[^>]+name=["']apple-mobile-web-app-title["'][^>]+content=["']BeerCall["']/i);
+    // 4. iOS 26/27 : AUCUNE balise <meta name="apple-mobile-web-app-*"> (avec elles,
+    //    iOS dépolit le haut de la PWA, WebKit 301994) ; la barre d'état est teintée
+    //    par la bande fixe #ios-status-tint, couleur opaque initiale.
+    expect(html, 'Aucune balise meta apple-mobile-web-app-*').not.toMatch(/<meta[^>]+name=["']apple-mobile-web-app-/i);
+    expect(html).toMatch(/<div[^>]+id=["']ios-status-tint["'][^>]+style=["']background-color:#[0-9a-f]{6}["']/i);
 
     // 5. Thème et viewport adaptés mobile
     expect(html).toMatch(/<meta[^>]+name=["']theme-color["'][^>]+content=["']#0F081C["']/i);
