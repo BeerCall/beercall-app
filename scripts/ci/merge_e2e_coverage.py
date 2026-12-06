@@ -17,7 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 FRONTEND = ROOT / "beercall-frontend"
-EXPECTED_SCENARIOS = 74
+EXPECTED_SCENARIOS = 79  # doit rester égal à RELEASE_SCENARIOS de scripts/run_release_e2e.py
 THRESHOLD = 75.0
 
 
