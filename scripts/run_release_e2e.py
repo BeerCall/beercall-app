@@ -1,4 +1,4 @@
-"""Run the current 86 browser scenarios on a disposable, instrumented release.
+"""Run the current 88 browser scenarios on a disposable, instrumented release.
 
 Never uses production credentials, bind-mounted uploads or the personal demo DB.
 Coverage scopes are those of the existing frontend report scripts, unchanged.
@@ -54,8 +54,8 @@ ROOT = Path(__file__).resolve().parents[1]
 # + 6 apero invitation scenarios (I1-I6)
 # + 7 chat message notification scenarios (D1-D7)
 # + 5 Bardex scenarios (E1-E5, plan-bardex phase 7)
-# + 7 Récap annuel scenarios (contrat API + parcours stories, lot E1) = 86.
-RELEASE_SCENARIOS = 86
+# + 9 Récap annuel scenarios (contrat API + parcours stories, lot E1) = 88.
+RELEASE_SCENARIOS = 88
 EXCLUDED_SPECS = {"world-probe.spec.ts"}
 
 
@@ -484,7 +484,7 @@ def release_specs(frontend):
 
 
 def lock_recipe(frontend, specs, env, shard):
-    """Lock the global recipe (86) then return the actual file-grouped shard count."""
+    """Lock the global recipe (88) then return the actual file-grouped shard count."""
     args = [spec.relative_to(frontend).as_posix() for spec in specs]
     global_listed = command(
         playwright_test(frontend, "--list", *args),
